@@ -159,11 +159,12 @@ public class FormatsTest {
 	// ---- aws -------------------------------------------------------------------------------------------------------
 
 	@Test
-	public void awsTakesEc2AndLeavesOutWhatSharesAnAddressWithAHealthCheckerOrACdn() throws Exception {
+	public void awsTakesEc2WithoutTheAddressesOfAHealthCheckerOrACdn() throws Exception {
 		// the preset asks for 500 blocks; the sample holds a handful
 		Formats.Parsed ec2 = parse(feed("{ source = aws }"), AWS, 1);
-		// 203.0.113.0/24 holds a Route 53 health checker's /26, 192.0.2.0/24 a CloudFront /25: left out whole, not split
-		assertEquals(List.of("198.51.100.0/24", "198.18.0.0/24", "2001:db8:1000::/40"), texts(ec2));
+		// 203.0.113.0/24 holds a Route 53 health checker's /26, 192.0.2.0/24 a CloudFront /25: exactly those are cut out
+		assertEquals(List.of("198.51.100.0/24", "203.0.113.128/25", "203.0.113.0/26", "192.0.2.128/25", "198.18.0.0/24",
+				"2001:db8:1000::/40"), texts(ec2));
 		assertEquals("1797349025", ec2.token());
 	}
 
@@ -185,9 +186,11 @@ public class FormatsTest {
 		FeederConfig.Feed oneRegion = custom("aws", ", regions = [eu-west-1]");
 		assertEquals(List.of("198.51.100.0/24", "2001:db8:1000::/40"), texts(parse(oneRegion, AWS)));
 
-		// excepted everywhere: a health checker in another region still takes its block off
+		// excepted whatever the regions: a health checker's addresses are cut out wherever it is listed
 		FeederConfig.Feed usEast = custom("aws", ", regions = [us-east-1], except-services = [ROUTE53_HEALTHCHECKS]");
-		assertEquals(List.of("192.0.2.0/24"), texts(parse(usEast, AWS)));
+		assertEquals(List.of("203.0.113.128/25", "203.0.113.0/26", "192.0.2.0/24"), texts(parse(usEast, AWS)));
+		String elsewhere = AWS.replace("203.0.113.64/26\", \"region\": \"us-east-1\"", "203.0.113.64/26\", \"region\": \"eu-west-1\"");
+		assertEquals(List.of("203.0.113.128/25", "203.0.113.0/26", "192.0.2.0/24"), texts(parse(usEast, elsewhere)));
 
 		// a mirror that keeps IPv4 only is still that file
 		String v4Only = AWS.substring(0, AWS.indexOf("\"ipv6_prefixes\"")).stripTrailing().replaceAll(",$", "") + "}";

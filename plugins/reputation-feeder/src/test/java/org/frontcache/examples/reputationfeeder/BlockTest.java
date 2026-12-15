@@ -53,6 +53,9 @@ public class BlockTest {
 		assertEquals(b("198.51.100.0/24"), b("198.51.100.77/24"));
 		assertEquals("198.51.100.0/24", b("198.51.100.77/24").text());
 		assertEquals(b("2001:db8::/32"), b("2001:db8:ffff::1/32"));
+		assertEquals("a network the plugin spells itself is compressed", "2001:db8::/32", b("2001:db8:ffff::1/32").text());
+		assertEquals("2001:0:0:1::/64", b("2001:0:0:1::5/64").text());
+		assertEquals("::/8", b("0:0:0:0:0:0:0:1/8").text());
 		assertEquals(b("198.51.100.7"), b("198.51.100.7/32"));
 		assertEquals(b("198.51.100.0/24").hashCode(), b("198.51.100.77/24").hashCode());
 		// an IPv4-mapped literal is the IPv4 address, as the node reads it
@@ -95,6 +98,53 @@ public class BlockTest {
 		assertFalse(b("::/0").contains(b("198.51.100.7")));
 		assertTrue(b("0.0.0.0/0").contains(b("255.255.255.255")));
 		assertTrue(b("::/0").contains(b("ffff::1")));
+	}
+
+	private static List<String> texts(List<Block> blocks) {
+		return blocks.stream().map(Block::text).toList();
+	}
+
+	@Test
+	public void minusCutsOutExactlyTheOtherBlocksAddresses() {
+		// nothing shared: itself; all of it held: nothing
+		assertEquals(List.of("198.51.100.0/24"), texts(b("198.51.100.0/24").minus(b("203.0.113.0/24"))));
+		assertEquals(List.of(), texts(b("198.51.100.0/24").minus(b("198.51.100.0/24"))));
+		assertEquals(List.of(), texts(b("198.51.100.64/26").minus(b("198.51.100.0/24"))));
+		// one block per bit between the two prefix lengths
+		assertEquals(List.of("198.51.100.128/25", "198.51.100.0/26"), texts(b("198.51.100.0/24").minus(b("198.51.100.64/26"))));
+		assertEquals(List.of("198.51.100.0/25", "198.51.100.192/26", "198.51.100.160/27", "198.51.100.144/28",
+				"198.51.100.136/29", "198.51.100.132/30", "198.51.100.130/31", "198.51.100.129"),
+				texts(b("198.51.100.0/24").minus(b("198.51.100.128"))));
+		assertEquals(List.of("2001:db8:8000::/33", "2001:db8:4000::/34", "2001:db8:2000::/35", "2001:db8:1000::/36"),
+				texts(b("2001:db8::/32").minus(b("2001:db8::/36"))));
+		// across the two halves of an IPv6 address
+		List<Block> left = b("2001:db8::/63").minus(b("2001:db8:0:1:8000::/65"));
+		assertEquals(List.of("2001:db8::/64", "2001:db8:0:1::/65"), texts(left));
+
+		// what is left and what was cut out are the block, and share nothing
+		Block whole = b("44.224.0.0/11");
+		Block hole = b("44.234.90.252/30");
+		List<Block> rest = whole.minus(hole);
+		assertEquals(19, rest.size());
+		long addresses = 4;
+		for (Block piece : rest)
+		{
+			assertTrue(whole.contains(piece));
+			assertFalse(piece.overlaps(hole));
+			for (Block other : rest)
+				assertTrue(piece == other || !piece.overlaps(other));
+			addresses += 1L << (32 - piece.prefix());
+		}
+		assertEquals(1L << 21, addresses);
+	}
+
+	@Test
+	public void minusAllCutsOutEveryOne() {
+		assertEquals(List.of("198.51.100.0/24"), texts(b("198.51.100.0/24").minusAll(List.of(b("203.0.113.0/24"), b("2001:db8::/32")))));
+		assertEquals(List.of("198.51.100.192/26", "198.51.100.0/26"),
+				texts(b("198.51.100.0/24").minusAll(List.of(b("198.51.100.64/26"), b("198.51.100.128/26")))));
+		assertEquals(List.of(), texts(b("198.51.100.0/24").minusAll(List.of(b("198.51.100.0/25"), b("198.51.100.128/25")))));
+		assertEquals(List.of(), texts(b("198.51.100.0/24").minusAll(List.of(b("203.0.113.0/24"), b("198.0.0.0/8")))));
 	}
 
 	@Test

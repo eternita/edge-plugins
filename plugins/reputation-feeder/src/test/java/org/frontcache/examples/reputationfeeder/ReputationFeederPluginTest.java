@@ -323,20 +323,22 @@ public class ReputationFeederPluginTest extends PluginContract {
 		answers.put("/hosting.txt", Answer.ok("198.51.100.77\n192.0.2.200\n# a comment\n"));
 		configure(feed("aws", "datacenter", "/aws.json", "aws", ""), feed("gcp", "datacenter", "/gcp.json", "prefixes", ""),
 				feed("hosting", "datacenter", "/hosting.txt", "text", ""), feed("late", "datacenter", "/missing.txt", "text", ""),
-				"never = [\"2001:db8:4000::1\"]");
+				"never = [\"2001:db8:4000::/40\"]");
 		awaitSettled("aws", "gcp", "hosting", "late");
 
 		List<String> datacenter = list("datacenter");
 		assertEquals(MARKER, datacenter.get(0));
-		// aws: EC2, without the blocks sharing an address with a health checker or CloudFront
+		// aws: EC2, without the addresses of a health checker or CloudFront
 		assertTrue(datacenter.contains("198.18.0.0/24"));
 		assertTrue(datacenter.contains("2001:db8:1000::/40"));
+		assertTrue("what is left of aws's 192.0.2.0/24 beside CloudFront's half", datacenter.contains("192.0.2.128/25"));
 		assertTrue(datacenter.contains("198.51.100.0/22"));
 		assertTrue(datacenter.contains("203.0.113.0/24"));
-		assertTrue(datacenter.contains("192.0.2.200"));
 		assertFalse("aws's /24 lies in gcp's /22", datacenter.contains("198.51.100.0/24"));
+		assertFalse("what is left of aws's 203.0.113.0/24 lies in gcp's", datacenter.contains("203.0.113.128/25"));
 		assertFalse("hosting's address lies in gcp's /22", datacenter.contains("198.51.100.77"));
-		assertFalse("the block holds an address the operator vouches for", datacenter.contains("2001:db8:4000::/44"));
+		assertFalse("hosting's address lies in aws's /25", datacenter.contains("192.0.2.200"));
+		assertFalse("the operator vouches for all of the block", datacenter.contains("2001:db8:4000::/44"));
 		assertTrue("a feed with nothing yet says so and contributes nothing: " + datacenter,
 				datacenter.contains("# late: " + base + "/missing.txt - nothing fetched yet"));
 		assertTrue(datacenter.contains("# aws: " + base + "/aws.json"));
@@ -345,13 +347,13 @@ public class ReputationFeederPluginTest extends PluginContract {
 		FeederStatusResponse status = status();
 		FeederStatusResponse.ListStatus l = status.list("datacenter");
 		assertEquals(5, l.blocks());
-		assertEquals(2, l.covered());
+		assertEquals("aws's /24 and the two pieces of its other /24, hosting's two addresses", 5, l.covered());
 		assertEquals(1, l.protectedBlocks());
 		assertEquals(List.of("aws", "gcp", "hosting", "late"), l.feeds());
 		assertEquals("lists/datacenter.txt", l.file());
 		assertNull(l.writeError());
 		FeederStatusResponse.FeedStatus aws = status.feed("aws");
-		assertEquals(3, aws.entries());
+		assertEquals(6, aws.entries());
 		assertEquals("1797349025", aws.token());
 		assertEquals("aws", aws.format());
 		assertNull(aws.lastError());
@@ -360,6 +362,23 @@ public class ReputationFeederPluginTest extends PluginContract {
 		assertEquals(-1, status.feed("late").entries());
 		assertEquals("HTTP 404", status.feed("late").lastError());
 		assertEquals(1, status.feed("late").failed());
+	}
+
+	@Test
+	public void whatTheOperatorVouchesForIsCutOutOfABlockAndTheRestStays() throws Exception {
+		answers.put("/a.txt", Answer.ok("198.51.100.0/24\n203.0.113.7\n2001:db8:1::/48\n"));
+		configure(feed("a", "a", "/a.txt", "text", ""), "never = [\"198.51.100.128/26\", \"203.0.113.0/24\"]");
+		awaitSettled("a");
+		assertEquals(List.of("198.51.100.0/25", "198.51.100.192/26", "2001:db8:1::/48"), blocks("a"));
+		assertEquals(2, status().list("a").protectedBlocks());
+		assertEquals("the feed holds what its publisher gave", 3, status().feed("a").entries());
+
+		// a reload with another never: the list follows, without a fetch
+		int fetched = hits.get();
+		configure(feed("a", "a", "/a.txt", "text", ""));
+		assertEquals(List.of("198.51.100.0/24", "203.0.113.7", "2001:db8:1::/48"), blocks("a"));
+		assertEquals(0, status().list("a").protectedBlocks());
+		assertEquals(fetched, hits.get());
 	}
 
 	@Test

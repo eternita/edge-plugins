@@ -182,12 +182,12 @@ final class Formats {
 		}
 		named(services, seenServices, "service");
 		named(regions, seenRegions, "region");
-		// by overlap: a block that shares an address with an excepted service's is left out whole, never split
-		List<Block> blocks = new ArrayList<>();
+		// cut out exactly: AWS announces whole /11s for EC2 with a health checker's /26 inside - leaving such a block
+		// out whole lost over a fifth of EC2's addresses (measured on the file of 2026-12-15)
+		Set<Block> blocks = new LinkedHashSet<>();
 		for (Block block : taken)
-			if (!block.overlapsAny(excepted))
-				blocks.add(block);
-		return new Parsed(blocks, string(root.get("syncToken")), List.of());
+			blocks.addAll(block.minusAll(excepted));
+		return new Parsed(new ArrayList<>(blocks), string(root.get("syncToken")), List.of());
 	}
 
 	/** A filter value the file does not have is most often a renamed one - and a list quietly short of it. */

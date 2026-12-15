@@ -102,9 +102,9 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 	}
 
 	/**
-	 * AWS services whose ranges never go on a list of rented machines, whatever {@code services} names: the Route 53
-	 * health checkers are very often the operator's own, and CloudFront's and Global Accelerator's addresses are
-	 * proxies with visitors behind them.
+	 * AWS services whose addresses never go on a list of rented machines, whatever {@code services} names - they are
+	 * cut out of the blocks taken: the Route 53 health checkers are very often the operator's own, and CloudFront's
+	 * and Global Accelerator's addresses are proxies with visitors behind them.
 	 */
 	static final List<String> AWS_EXCEPT = List.of("ROUTE53_HEALTHCHECKS", "ROUTE53_HEALTHCHECKS_PUBLISHING", "CLOUDFRONT",
 			"CLOUDFRONT_ORIGIN_FACING", "GLOBALACCELERATOR");

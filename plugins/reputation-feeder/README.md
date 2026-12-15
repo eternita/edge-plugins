@@ -94,9 +94,10 @@ preset yet; a mirror of its ranges as plain text works with `format = text`.
 
 ### `never`
 
-Addresses and blocks you vouch for - offices, the origin, a partner's callback range. Protection is **overlap**: a
-block of a feed that shares even one address with a `never` block is left out whole (never split), and counted as
-`protectedBlocks` in status.
+Addresses and blocks you vouch for - offices, the origin, a partner's callback range. They are **cut out exactly**: a
+feed's block that holds a `never` address stays on the list without it (a /24 around a vouched-for /26 becomes a /25
+and a /26), and one wholly inside a `never` block is left out. Status counts the blocks touched as `protectedBlocks`.
+Changing `never` rewrites the lists at the reload, without a fetch.
 
 ## What each list is, and what to do with it
 
@@ -136,14 +137,17 @@ spares the list lookup.
 ### AWS: which services
 
 `AMAZON` is every AWS range; the other services are subsets. The feed takes **`services = [EC2]`** - instances, NAT
-gateways, Lambda and Fargate egress - and then **leaves out every block sharing an address with a block of
-`except-services`**, by default `ROUTE53_HEALTHCHECKS`, `ROUTE53_HEALTHCHECKS_PUBLISHING`, `CLOUDFRONT`,
-`CLOUDFRONT_ORIGIN_FACING` and `GLOBALACCELERATOR`, in every region:
+gateways, Lambda and Fargate egress - and then **cuts out the addresses of `except-services`**, by default
+`ROUTE53_HEALTHCHECKS`, `ROUTE53_HEALTHCHECKS_PUBLISHING`, `CLOUDFRONT`, `CLOUDFRONT_ORIGIN_FACING` and
+`GLOBALACCELERATOR`, whatever `regions` says:
 
 - the Route 53 health checkers are very often your own - a rule that slows them marks the site unhealthy;
 - CloudFront's and Global Accelerator's addresses are proxies with visitors behind them.
 
-A service or region the file does not have refuses the result (most often it was renamed).
+Exactly those addresses: AWS lists whole /11s for EC2 with a health checker's /26 inside, and leaving such a block
+out whole would lose a fifth of EC2 (on the file of 2026-12-15: 4,520 EC2 blocks become 6,152, holding 99.9 % of EC2's
+IPv4 addresses and none of the excepted services'). A service or region the file does not have refuses the result
+(most often it was renamed).
 
 ### The one thing this plugin cannot see
 
@@ -187,7 +191,7 @@ A killed node leaves its lists as they were. When removing the plugin for good, 
   blocks held, the publisher's token, valid until, expired or not, last error, consecutive failures, `notBefore` (a
   refresh is refused until then), seconds to the next fetch, and the counts `fetched`, `unchanged` (a 304), `refused`
   (a result not taken), `failed` (no result); each list: blocks written, `covered` (left out because another block
-  holds them), `protectedBlocks`, `writeError`.
+  holds them), `protectedBlocks` (a `never` block was cut out of them), `writeError`.
 - `reputation-feeder-refresh[&feed=<name>]` - fetch now, every feed or one; a feed asked for too soon is named in
   `notes` and not fetched. Write-gated: it rewrites `conf/lists`.
 
@@ -203,6 +207,10 @@ was last *confirmed*, and until when it is valid, is in status.
   itself. Read their terms before enabling the feed - using it is your agreement with them, not this plugin's.
 - **Tor exit list** - published by the Tor Project at `check.torproject.org`.
 - **AWS** and **Google Cloud** publish their ranges for this kind of use; neither states a fetch limit.
+
+All four publishers were fetched once through the plugin on 2026-12-15 and every file read as its format expects:
+1,360 Tor exits, 1,753 + 90 DROP blocks, 1,169 Google Cloud blocks, and AWS's file of that day gives 6,152. Tor, AWS
+and Google answered a conditional request with `304`.
 
 ## Build and install
 

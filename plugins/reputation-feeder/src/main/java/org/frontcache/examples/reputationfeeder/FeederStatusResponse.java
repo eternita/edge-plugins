@@ -52,7 +52,7 @@ public class FeederStatusResponse extends ActionResponse {
 	 *
 	 * @param blocks          the address blocks the file holds; -1 before it was written
 	 * @param covered         blocks left out because another block of the list holds them
-	 * @param protectedBlocks blocks left out because they share an address with a {@code never} block
+	 * @param protectedBlocks blocks a {@code never} block was cut out of - whole, or leaving the rest of the block
 	 * @param writeError      why the last write kept the file as it was; null after a write
 	 */
 	public record ListStatus(String name, String file, List<String> feeds, int blocks, int covered, int protectedBlocks,

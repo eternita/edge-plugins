@@ -17,7 +17,6 @@ package org.frontcache.examples.reputationfeeder;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -118,22 +117,44 @@ final class Block {
 		return new Block(v6, maskedHigh, maskedLow, prefix, (prefix == bits) ? network : network + "/" + prefix);
 	}
 
+	/** The network as text: dotted for IPv4, and for IPv6 lower case with its longest run of zero groups as {@code ::}. */
 	private static String spell(boolean v6, long high, long low) {
-		byte[] bytes = new byte[v6 ? 16 : 4];
-		if (v6)
-			for (int i = 0; i < 8; i++)
-			{
-				bytes[i] = (byte) (high >>> (56 - 8 * i));
-				bytes[8 + i] = (byte) (low >>> (56 - 8 * i));
-			}
-		else
-			for (int i = 0; i < 4; i++)
-				bytes[i] = (byte) (low >>> (24 - 8 * i));
-		try {
-			return InetAddress.getByAddress(bytes).getHostAddress();
-		} catch (UnknownHostException e) {
-			throw new IllegalStateException(e);   // the array has a legal length
+		if (!v6)
+			return ((low >>> 24) & 0xff) + "." + ((low >>> 16) & 0xff) + "." + ((low >>> 8) & 0xff) + "." + (low & 0xff);
+		int[] groups = new int[8];
+		for (int i = 0; i < 4; i++)
+		{
+			groups[i] = (int) ((high >>> (48 - 16 * i)) & 0xffff);
+			groups[4 + i] = (int) ((low >>> (48 - 16 * i)) & 0xffff);
 		}
+		int runStart = -1;
+		int runLength = 1;   // a single zero group is written out
+		for (int i = 0; i < 8; i++)
+		{
+			int j = i;
+			while (j < 8 && 0 == groups[j])
+				j++;
+			if (j - i > runLength)
+			{
+				runStart = i;
+				runLength = j - i;
+			}
+			i = Math.max(i, j);
+		}
+		StringBuilder out = new StringBuilder();
+		for (int i = 0; i < 8; i++)
+		{
+			if (i == runStart)
+			{
+				out.append("::");
+				i += runLength - 1;
+				continue;
+			}
+			if (0 < out.length() && ':' != out.charAt(out.length() - 1))
+				out.append(':');
+			out.append(Integer.toHexString(groups[i]));
+		}
+		return out.toString();
 	}
 
 	/** The top {@code bits} of 64 set; none for 0 or less, all for 64 or more. */
@@ -178,6 +199,58 @@ final class Block {
 		long h = v6 ? high & mask64(bits) : 0;
 		long l = v6 ? low & mask64(bits - 64) : low & (mask64(bits + 32) & 0xFFFFFFFFL);
 		return new Block(v6, h, l, bits, null);
+	}
+
+	/** The other half of the block one bit wider that holds this one. */
+	private Block sibling() {
+		long h = high;
+		long l = low;
+		if (!v6)
+			l ^= 1L << (32 - prefix);
+		else if (prefix <= 64)
+			h ^= 1L << (64 - prefix);
+		else
+			l ^= 1L << (128 - prefix);
+		String network = spell(v6, h, l);
+		return new Block(v6, h, l, prefix, (prefix == (v6 ? 128 : 32)) ? network : network + "/" + prefix);
+	}
+
+	/**
+	 * This block without the addresses of {@code other}, as blocks: itself when they share none, nothing when
+	 * {@code other} holds it all, and else one block per bit between the two prefix lengths - exactly the addresses
+	 * left, none more and none fewer.
+	 */
+	List<Block> minus(Block other) {
+		if (!overlaps(other))
+			return List.of(this);
+		if (other.contains(this))
+			return List.of();
+		List<Block> left = new ArrayList<>(other.prefix - prefix);
+		for (int bits = prefix + 1; bits <= other.prefix; bits++)
+			left.add(other.widenedTo(bits).sibling());   // at each width, the half that does not hold other
+		return left;
+	}
+
+	/** The block without the addresses of any of {@code others}, as blocks. */
+	List<Block> minusAll(Collection<Block> others) {
+		List<Block> pieces = List.of(this);
+		for (Block other : others)
+		{
+			boolean touched = false;
+			for (Block piece : pieces)
+				if (piece.overlaps(other))
+				{
+					touched = true;
+					break;
+				}
+			if (!touched)
+				continue;
+			List<Block> next = new ArrayList<>();
+			for (Block piece : pieces)
+				next.addAll(piece.minus(other));
+			pieces = next;
+		}
+		return pieces;
 	}
 
 	/** Whether the block is wider than a list may hold. */

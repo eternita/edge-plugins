@@ -528,10 +528,14 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			List<Block> part = new ArrayList<>(good.size());
 			for (Block block : good)
 			{
-				if (!cfg.never().isEmpty() && block.overlapsAny(cfg.never()))
-					protectedBlocks++;
-				else
+				if (cfg.never().isEmpty() || !block.overlapsAny(cfg.never()))
 					part.add(block);
+				else
+				{
+					// exactly the vouched-for addresses are cut out: the rest of the block stays on the list
+					protectedBlocks++;
+					part.addAll(block.minusAll(cfg.never()));
+				}
 			}
 			parts.put(feed.name(), part);
 			all.addAll(part);
