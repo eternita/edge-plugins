@@ -5,7 +5,7 @@ comes from:
 
 - **Tor exits** - the Tor Project's bulk exit list;
 - **the Spamhaus DROP lists** - netblocks "leased or stolen by professional spam or cyber-crime operations";
-- **AWS and Google Cloud ranges** - where rented machines live, and with them most scrapers;
+- **AWS, Google Cloud and Azure ranges** - where rented machines live, and with them most scrapers;
 - **any other list** in a format it reads, from a URL you name.
 
 ```
@@ -45,8 +45,9 @@ feeds = [
   { source = tor-exits }                                   # lists/tor-exits.txt
   { source = spamhaus-drop }                               # lists/spamhaus-drop.txt
   { source = spamhaus-drop-v6, list = spamhaus-drop }      # the same list
-  { source = aws, list = datacenter }                      # lists/datacenter.txt = the two together
-  { source = gcp, list = datacenter }
+  { source = aws,   list = datacenter }                    # lists/datacenter.txt = the three together
+  { source = gcp,   list = datacenter }
+  { source = azure, list = datacenter }
   # anything else in a format the plugin reads
   { name = hosting, list = datacenter, url = "https://mirror.example/hosting.txt", format = text, every = 24h }
 ]
@@ -69,13 +70,15 @@ HOCON: put each feed on a line of its own (or separate them with commas) - two o
   `text` (one address or CIDR block per line; `#` and `;` start a comment, also after an entry),
   `prefixes` (`{"prefixes":[{"ipv4Prefix":…},{"ipv6Prefix":…}]}` - Google's, Bing's, Apple's, OpenAI's),
   `aws` (AWS's `ip-ranges.json`),
+  `azure` (Azure's service tags file),
   `spamhaus` (the DROP JSON: one record per line, then a metadata record).
 - **`url`** - `https`; plain `http` only to a loopback host. A redirect is not followed.
 - **`every`** - how often it is fetched, 1m..30d (a preset has a floor, below).
 - **`max-age`** - how long a result is enforced without the publisher confirming it: at least twice `every`, at most
   365d.
 - **`min-entries` / `max-entries`** - a result with fewer or more blocks (after the filters) is refused.
-- `aws` only: **`services`** (default `[EC2]`), **`except-services`**, **`regions`**. `prefixes` only: **`scopes`**.
+- `aws` only: **`services`** (default `[EC2]`), **`except-services`**, **`regions`**. `azure` only: **`tags`** (default
+  `[AzureCloud]`), **`except-tags`**. `prefixes` only: **`scopes`**.
 
 At most 32 feeds and 8 lists.
 
@@ -88,9 +91,9 @@ At most 32 feeds and 8 lists.
 | `spamhaus-drop-v6` | `https://www.spamhaus.org/drop/drop_v6.json` | 24h (24h) | 7d | 1 .. 10,000 |
 | `aws` | `https://ip-ranges.amazonaws.com/ip-ranges.json` | 24h (1h) | 30d | 500 .. 50,000 |
 | `gcp` | `https://www.gstatic.com/ipranges/cloud.json` | 24h (1h) | 30d | 100 .. 50,000 |
+| `azure` | the file linked from `https://www.microsoft.com/en-us/download/details.aspx?id=56519` | 24h (1h) | 30d | 500 .. 50,000 |
 
-A custom feed: `every = 24h`, `max-age = 7d`, 1 .. 50,000. Azure publishes no file at a stable address and is not a
-preset yet; a mirror of its ranges as plain text works with `format = text`.
+A custom feed: `every = 24h`, `max-age = 7d`, 1 .. 50,000.
 
 ### `never`
 
@@ -128,8 +131,8 @@ datacenter   | client-ip:@lists/datacenter.txt | datacenter
   is **IPv4 only**: there is no official list of IPv6 exits, so a Tor user exiting over IPv6 is not matched.
 - **Cloud ranges** hold scrapers - and corporate proxies and VPNs, uptime and SEO monitors, payment and webhook
   callbacks, link unfurlers, AI assistants fetching a page for a person, and quite possibly your own origin, CI and
-  back office. A datacenter address is a **signal to combine with a path and a rate, never a verdict**. And `aws` plus
-  `gcp` is not "every datacenter": most cheap scraping comes from hosting companies that publish no range file.
+  back office. A datacenter address is a **signal to combine with a path and a rate, never a verdict**. And the three
+  presets are not "every datacenter": most cheap scraping comes from hosting companies that publish no range file.
 
 Put the narrow, cheap condition where it prunes - conditions short-circuit left to right, and a `uri~` that fails
 spares the list lookup.
@@ -147,7 +150,26 @@ gateways, Lambda and Fargate egress - and then **cuts out the addresses of `exce
 Exactly those addresses: AWS lists whole /11s for EC2 with a health checker's /26 inside, and leaving such a block
 out whole would lose a fifth of EC2 (on the file of 2026-12-15: 4,520 EC2 blocks become 6,152, holding 99.9 % of EC2's
 IPv4 addresses and none of the excepted services'). A service or region the file does not have refuses the result
-(most often it was renamed).
+(most often it was renamed) - an **excepted** one too: without it, the addresses it used to cut out would go on the
+list.
+
+### Azure: a file without an address of its own
+
+Azure's ranges are in `ServiceTags_Public_<date>.json`, published weekly at an address that changes every time. The
+`azure` source reads Microsoft's download page, takes from it **only** a link of exactly that shape on
+`download.microsoft.com` - the newest, if there are several - and fetches that file. The same file as last time is
+the publisher confirming what the feed holds, and is not downloaded again.
+
+It takes **`tags = [AzureCloud]`** (every datacenter public address; `AzureCloud.westeurope` and the like narrow it)
+and cuts out the addresses of **`except-tags`**, by default `AzureFrontDoor.Frontend`, `AzureFrontDoor.Backend`,
+`AzureFrontDoor.FirstParty`, `AzureTrafficManager` and `ApplicationInsightsAvailability`: Front Door is a proxy with
+visitors behind it (its backend addresses are what a node behind Front Door sees every visitor as), and the other two
+are probes that are very often your own. A tag the file does not have refuses the result.
+
+If Microsoft redesigns the page, the feed fails as any feed does - it keeps what it holds until `max-age`, and its
+`lastError` says `no ServiceTags_Public link on the page`. Until the plugin follows, mirror the file and name it:
+`{ source = azure, url = "https://mirror.example/ServiceTags_Public.json" }` - a `url` of your own is the file itself,
+and no page is read.
 
 ### The one thing this plugin cannot see
 
@@ -169,8 +191,9 @@ trusted proxies (guard-getting-started §5.1) before letting the rule act.
 - **Overwrite or empty a list it does not manage.** `writeList` writes `# managed by plugin reputation-feeder` as the
   first line and never replaces a file without it. The refusal is the list's `writeError`, and the node reports the
   plugin `degraded`.
-- **Follow a link, or put fetched text on a list.** Nothing from a body reaches a list but addresses; the one
-  exception is a publisher's notice, written as a comment, reduced to one line of printable ASCII.
+- **Follow a link, or put fetched text on a list.** The one link ever taken from fetched content is Azure's file, by
+  its exact shape, on Microsoft's download host. Nothing from a body reaches a list but addresses; the one exception
+  is a publisher's notice, written as a comment, reduced to one line of printable ASCII.
 - **Fetch more often than a publisher allows** - on any path. `every` below a preset's floor refuses the config, and
   neither a restart, a reload nor `reputation-feeder-refresh` attempts a feed sooner after its last attempt than its
   gap: an hour for Spamhaus ("automated downloads must be at least one hour apart"), ten minutes for the other
@@ -194,6 +217,27 @@ A killed node leaves its lists as they were. When removing the plugin for good, 
   holds them), `protectedBlocks` (a `never` block was cut out of them), `writeError`.
 - `reputation-feeder-refresh[&feed=<name>]` - fetch now, every feed or one; a feed asked for too soon is named in
   `notes` and not fetched. Write-gated: it rewrites `conf/lists`.
+- `reputation-feeder-lookup&address=<ip>` - "why was this customer challenged?": each feed holding the address, the
+  block that holds it, what the source says of the block (`label`: a DROP listing's SBL id, an AWS region and service,
+  an Azure tag, a Google Cloud scope, the comment after an entry of a `text` feed), and whether the address is
+  `listed` now - with a `note` when it is not (the feed expired, the address is in `never`, the list was not written).
+  Reads only, and keeps nothing.
+
+## Metrics
+
+On the node's `/fc-metrics`, read at scrape time; the labels are the config's feed and list names.
+
+| series | |
+|---|---|
+| `frontcache_reputation_feed_entries{feed}` | address blocks the feed's last good result holds |
+| `frontcache_reputation_feed_age_seconds{feed}` | since the publisher last gave or confirmed it |
+| `frontcache_reputation_feed_expired{feed}` | 1 while the result is past `max-age` and its blocks are off the list |
+| `frontcache_reputation_feed_fetches_total{feed, outcome}` | `ok`, `unchanged`, `refused`, `failed` |
+| `frontcache_reputation_list_blocks{list}` | address blocks the list file holds |
+| `frontcache_reputation_list_protected{list}` | blocks a `never` block was cut out of |
+
+**Alert on `frontcache_reputation_feed_expired == 1`**: an expired feed changes what the node enforces, and nothing
+else tells you but the log.
 
 A list is written only when its content changes, so its comments say when a feed's blocks last *changed*; when a feed
 was last *confirmed*, and until when it is valid, is in status.
@@ -206,11 +250,11 @@ was last *confirmed*, and until when it is valid, is in status.
   data directory), no more than one download a day. This plugin ships none of their data; each node fetches for
   itself. Read their terms before enabling the feed - using it is your agreement with them, not this plugin's.
 - **Tor exit list** - published by the Tor Project at `check.torproject.org`.
-- **AWS** and **Google Cloud** publish their ranges for this kind of use; neither states a fetch limit.
+- **AWS**, **Google Cloud** and **Azure** publish their ranges for this kind of use; none states a fetch limit.
 
-All four publishers were fetched once through the plugin on 2026-12-15 and every file read as its format expects:
-1,360 Tor exits, 1,753 + 90 DROP blocks, 1,169 Google Cloud blocks, and AWS's file of that day gives 6,152. Tor, AWS
-and Google answered a conditional request with `304`.
+All five publishers were fetched through the plugin on 2026-12-15 and every file read as its format expects: 1,360
+Tor exits, 1,753 + 90 DROP blocks, 6,152 AWS blocks, 1,169 Google Cloud blocks, 15,241 Azure blocks - a `datacenter`
+list of the three clouds is 22,562 blocks. Tor, AWS and Google answered a conditional request with `304`.
 
 ## Build and install
 

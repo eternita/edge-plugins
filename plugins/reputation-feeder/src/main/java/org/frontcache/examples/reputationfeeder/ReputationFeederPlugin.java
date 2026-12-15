@@ -59,7 +59,7 @@ import com.typesafe.config.Config;
 
 /**
  * Reputation feeder: keeps address lists under {@code conf/lists/} current from published sources - Tor exits, the
- * Spamhaus DROP lists, AWS's and Google Cloud's ranges, or any list in a format it reads - for rules such as
+ * Spamhaus DROP lists, AWS's, Google Cloud's and Azure's ranges, or any list in a format it reads - for rules such as
  *
  * <pre>
  * drop      | client-ip:@lists/spamhaus-drop.txt             | reject:403
@@ -81,13 +81,21 @@ import com.typesafe.config.Config;
  * </ul>
  * A list is the union of the feeds that name it, a feed with nothing (yet, or any more) contributing nothing.
  *
- * <p>Management actions: {@code reputation-feeder-status}, and {@code reputation-feeder-refresh[&feed=<name>]}
- * (write-gated) to fetch now - never sooner after the last attempt than the publisher allows.
+ * <p>Management actions: {@code reputation-feeder-status}, {@code reputation-feeder-refresh[&feed=<name>]}
+ * (write-gated) to fetch now - never sooner after the last attempt than the publisher allows - and
+ * {@code reputation-feeder-lookup&address=<ip>}: which feeds and lists hold an address. Meters:
+ * {@code frontcache_reputation_feed_*} per feed and {@code frontcache_reputation_list_*} per list.
  */
 public final class ReputationFeederPlugin implements FrontcachePlugin {
 
 	static final String STATUS = "reputation-feeder-status";
 	static final String REFRESH = "reputation-feeder-refresh";
+	static final String LOOKUP = "reputation-feeder-lookup";
+
+	/** A page that links to a feed's file (Azure's) is HTML, and small. */
+	static final int PAGE_MAX_BYTES = 2 * 1024 * 1024;
+	/** The blocks of one feed a lookup names for an address - a list may hold a block inside another. */
+	static final int LOOKUP_BLOCKS = 5;
 
 	/** How often feeds are looked at for expiry, and a list that could not be written is tried again. */
 	static final Duration SWEEP = Duration.ofMinutes(1);
@@ -116,6 +124,10 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		/** The last good result; null with none. */
 		volatile List<Block> good;
 		volatile List<String> notices = List.of();
+		/** What the source says of a block, for a lookup; never written to a list. */
+		volatile Map<Block, String> labels = Map.of();
+		/** The file a discovered feed's result came from - the same file again is the publisher confirming it. */
+		volatile String resource;
 		volatile String token;
 		volatile String etag;
 		volatile String lastModified;
@@ -162,6 +174,10 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	private volatile FeedFetcher fetcher;
 
 	private final Object files = new Object();
+
+	/** exporter registry -> its FeederMeters; typed Object so this class loads on a class path without Micrometer */
+	private final Map<Object, Object> meters = new java.util.IdentityHashMap<>();
+	private boolean metersFailed;
 
 	public ReputationFeederPlugin() {
 		// cheap and side-effect free: the node may construct a plugin before any engine exists
@@ -280,8 +296,10 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		{
 			if (!cfg.feeds().isEmpty())
 				LOG.warn("reputation-feeder: this node offers plugins no scheduler (before 2.13.0) - nothing is fetched");
+			syncMeters();
 			return;
 		}
+		syncMeters();
 		for (FeederConfig.Feed feed : cfg.feeds())
 		{
 			FeedState state = states.get(feed.name());
@@ -292,6 +310,85 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		}
 		if (!cfg.feeds().isEmpty())
 			sweep = scheduler.scheduleWithFixedDelay(this::sweep, SWEEP.toMillis(), SWEEP.toMillis(), TimeUnit.MILLISECONDS);
+	}
+
+	// ---- meters --------------------------------------------------------------------------------------------------
+
+	/** Possibly before {@link #start}, and once per exporter: the series are per feed and per list of the config. */
+	@Override
+	public void bindMeters(Object meterRegistry) {
+		synchronized (meters) {
+			meters.putIfAbsent(meterRegistry, null);
+		}
+		syncMeters();
+	}
+
+	/** The series follow the config: one set per feed and per list it names now. */
+	private void syncMeters() {
+		FeederConfig cfg = config;
+		synchronized (meters) {
+			if (meters.isEmpty())
+				return;
+			try {
+				for (Map.Entry<Object, Object> entry : meters.entrySet())
+					entry.setValue(FeederMeters.sync(entry.getValue(), entry.getKey(), this,
+							cfg.feeds().stream().map(FeederConfig.Feed::name).toList(), cfg.lists()));
+			} catch (LinkageError | RuntimeException e) {
+				// a node whose registry is not the Micrometer this was built with: status still has every number
+				if (!metersFailed)
+					LOG.warn("reputation-feeder: no metrics are exported: {}", String.valueOf(e));
+				metersFailed = true;
+			}
+		}
+	}
+
+	private FeedState stateOf(String feed) {
+		return states.get(feed);
+	}
+
+	double feedEntries(String feed) {
+		FeedState state = stateOf(feed);
+		List<Block> good = (null == state) ? null : state.good;
+		return (null == good) ? 0 : good.size();
+	}
+
+	/** Seconds since the publisher last gave or confirmed what the feed holds; NaN with nothing held. */
+	double feedAgeSeconds(String feed) {
+		FeedState state = stateOf(feed);
+		Instant success = (null == state || null == state.good) ? null : state.lastSuccess;
+		return (null == success) ? Double.NaN : Math.max(0, Duration.between(success, clock.instant()).toMillis() / 1000.0);
+	}
+
+	double feedExpired(String feed) {
+		FeedState state = stateOf(feed);
+		return (null != state && state.expired) ? 1 : 0;
+	}
+
+	/** @param outcome ok, unchanged, refused or failed */
+	double feedFetches(String feed, String outcome) {
+		FeedState state = stateOf(feed);
+		if (null == state)
+			return 0;
+		return switch (outcome) {
+			case "ok" -> state.fetched.get();
+			case "unchanged" -> state.unchanged.get();
+			case "refused" -> state.refused.get();
+			default -> state.failed.get();
+		};
+	}
+
+	double listBlocks(String list) {
+		synchronized (lists) {
+			ListState ls = listStates.get(list);
+			return (null == ls) ? 0 : Math.max(0, ls.blocks);
+		}
+	}
+
+	double listProtected(String list) {
+		synchronized (lists) {
+			ListState ls = listStates.get(list);
+			return (null == ls) ? 0 : ls.protectedBlocks;
+		}
 	}
 
 	private void cancel() {
@@ -306,6 +403,8 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	private static void forget(FeedState state) {
 		state.good = null;
 		state.notices = List.of();
+		state.labels = Map.of();
+		state.resource = null;
 		state.shape = null;
 		state.token = null;
 		state.etag = null;
@@ -346,9 +445,26 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			state.lastAttempt = now;
 			state.url = feed.url().toString();
 			boolean conditional = null != state.good && feed.shape().equals(state.shape);
-			FeedFetcher.Fetched got = f.fetch(route.apply(feed.url()), feed.format().maxBytes(),
-					conditional ? state.etag : null, conditional ? state.lastModified : null);
-			if (got.notModified())
+			FeedFetcher.Fetched got = null;
+			String resource = null;
+			boolean confirmed;
+			if (feed.discover())
+			{
+				// the publisher's page names the file, whose address changes with every publication. The same file
+				// again is the publisher confirming what is held - and is not downloaded
+				URI file = Formats.azureFile(f.fetch(route.apply(feed.url()), PAGE_MAX_BYTES, null, null).body());
+				resource = file.toString();
+				confirmed = conditional && resource.equals(state.resource);
+				if (!confirmed)
+					got = f.fetch(route.apply(file), feed.format().maxBytes(), null, null);
+			}
+			else
+			{
+				got = f.fetch(route.apply(feed.url()), feed.format().maxBytes(), conditional ? state.etag : null,
+						conditional ? state.lastModified : null);
+				confirmed = got.notModified();
+			}
+			if (confirmed)
 			{
 				// the publisher confirms what is held: it is good for another max-age
 				state.lastSuccess = now;
@@ -360,7 +476,7 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			}
 			else
 			{
-				take(feed, state, Formats.parse(feed, got.body()), got, now);
+				take(feed, state, Formats.parse(feed, got.body()), got, resource, now);
 				state.fetched.incrementAndGet();
 			}
 			state.lastError = null;
@@ -383,9 +499,11 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 
 	/** A result that passed every check becomes the feed's, and its list is written. */
 	private void take(FeederConfig.Feed feed, FeedState state, Formats.Parsed parsed, FeedFetcher.Fetched got,
-			Instant now) throws Formats.Refused {
+			String resource, Instant now) throws Formats.Refused {
 		List<Block> beforeGood = state.good;
 		List<String> beforeNotices = state.notices;
+		Map<Block, String> beforeLabels = state.labels;
+		String beforeResource = state.resource;
 		String beforeShape = state.shape;
 		String beforeToken = state.token;
 		String beforeEtag = state.etag;
@@ -400,8 +518,13 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			notices.add(plain(notice, 200));
 		state.good = List.copyOf(parsed.blocks());
 		state.notices = List.copyOf(notices);
+		state.labels = Map.copyOf(parsed.labels());
+		state.resource = resource;
 		state.shape = feed.shape();
-		state.token = (null == parsed.token()) ? null : plain(parsed.token(), 64);
+		// a discovered file's name is its date: part of the publisher's version of it
+		String token = (null == resource) ? parsed.token()
+				: ((null == parsed.token()) ? "" : parsed.token() + " ") + Formats.fileName(URI.create(resource));
+		state.token = (null == token) ? null : plain(token, 64);
 		state.etag = got.etag();
 		state.lastModified = got.lastModified();
 		state.lastSuccess = now;
@@ -418,6 +541,8 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 				// the node's own check of the lines disagreed with this plugin's: the list keeps the last result
 				state.good = beforeGood;
 				state.notices = beforeNotices;
+				state.labels = beforeLabels;
+				state.resource = beforeResource;
 				state.shape = beforeShape;
 				state.token = beforeToken;
 				state.etag = beforeEtag;
@@ -691,11 +816,14 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 				if (!feed.shape().equals(p.getProperty(name + ".shape")) || null == p.getProperty(name + ".success"))
 					continue;
 				List<String> notices = new ArrayList<>();
-				List<Block> blocks = readGood(feed, notices);
+				Map<Block, String> labels = new HashMap<>();
+				List<Block> blocks = readGood(feed, notices, labels);
 				if (null == blocks)
 					continue;
 				state.good = blocks;
 				state.notices = List.copyOf(notices);
+				state.labels = Map.copyOf(labels);
+				state.resource = p.getProperty(name + ".resource");
 				state.shape = feed.shape();
 				state.lastSuccess = instant(p.getProperty(name + ".success"));
 				state.lastChanged = instant(p.getProperty(name + ".changed", p.getProperty(name + ".success")));
@@ -713,7 +841,7 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	}
 
 	/** The result kept for the feed - judged again, by the bounds the config has now; null with none to use. */
-	private List<Block> readGood(FeederConfig.Feed feed, List<String> notices) {
+	private List<Block> readGood(FeederConfig.Feed feed, List<String> notices, Map<Block, String> labels) {
 		File file = dataFile(feed.name() + ".feed");
 		if (null == file || !file.isFile())
 			return null;
@@ -725,10 +853,13 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 					notices.add(plain(line.substring(2), 200));
 				else if (!line.isBlank())
 				{
-					Block block = Block.parse(line);
+					int tab = line.indexOf('\t');   // <block>, or <block> TAB <label>
+					Block block = Block.parse((0 > tab) ? line : line.substring(0, tab));
 					if (null == block)
 						throw new Formats.Refused("a line that is not an address block");
 					blocks.add(block);
+					if (-1 < tab && !line.substring(tab + 1).isBlank())
+						labels.put(block, plain(line.substring(tab + 1), 80));
 				}
 			}
 			Formats.check(blocks, feed);
@@ -743,8 +874,12 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		StringBuilder text = new StringBuilder();
 		for (String notice : state.notices)
 			text.append("# ").append(notice).append('\n');
+		Map<Block, String> labels = state.labels;
 		for (Block block : state.good)
-			text.append(block.text()).append('\n');
+		{
+			String label = labels.get(block);
+			text.append(block.text()).append((null == label) ? "" : "\t" + label).append('\n');
+		}
 		write(dataFile(feed.name() + ".feed"), text.toString(), "a restart fetches " + feed.name() + " again");
 	}
 
@@ -759,6 +894,7 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			put(p, name + ".success", state.lastSuccess);
 			put(p, name + ".changed", state.lastChanged);
 			put(p, name + ".token", state.token);
+			put(p, name + ".resource", state.resource);
 			put(p, name + ".etag", state.etag);
 			put(p, name + ".modified", state.lastModified);
 		});
@@ -839,7 +975,62 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 			public ActionResponse handle(ManagementRequest request) {
 				return refresh(request);
 			}
+		}, LOOKUP, new ManagementAction() {
+			@Override
+			public String description() {
+				return "which feeds and lists hold address=<ip>, through which block, and what the source says of it";
+			}
+
+			@Override
+			public ActionResponse handle(ManagementRequest request) {
+				return lookup(request);
+			}
 		});
+	}
+
+	/**
+	 * "Why was this customer challenged?" - reads only, and keeps nothing: the lists are published data, and the
+	 * address is the operator's to ask about.
+	 */
+	private ActionResponse lookup(ManagementRequest request) {
+		Block address = Block.parse(request.parameter("address"));
+		if (null == address || address.prefix() != (address.isV6() ? 128 : 32))
+			return error(LOOKUP, "address=<ip> is required - one IPv4 or IPv6 address, not a block or a name");
+		FeederConfig cfg = config;
+		FeederLookupResponse response = new FeederLookupResponse();
+		response.setAction(LOOKUP);
+		response.setResponseStatus(ActionResponse.RESPONSE_STATUS_OK);
+		response.setAddress(address.text());
+		boolean vouched = address.overlapsAny(cfg.never());
+		for (FeederConfig.Feed feed : cfg.feeds())
+		{
+			FeedState state = states.get(feed.name());
+			List<Block> good = (null == state) ? null : state.good;
+			if (null == good)
+				continue;
+			String listError;
+			synchronized (lists) {
+				ListState ls = listStates.get(feed.list());
+				listError = (null == ls || null == ls.written) ? ((null == ls || null == ls.writeError)
+						? "it is not written yet" : ls.writeError) : ls.writeError;
+			}
+			String note = !started ? "the plugin is not running - its lists are empty"
+					: state.expired ? "the feed is expired - its blocks are off the list"
+					: vouched ? "the address is in never - cut out of the list"
+					: (null != listError) ? "the list keeps what it had: " + listError : null;
+			Map<Block, String> labels = state.labels;
+			int found = 0;
+			for (Block block : good)
+			{
+				if (!block.contains(address))
+					continue;
+				response.getHits().add(new FeederLookupResponse.Hit(feed.name(), feed.source(),
+						"lists/" + feed.list() + ".txt", block.text(), labels.get(block), null == note, note));
+				if (++found >= LOOKUP_BLOCKS)
+					break;
+			}
+		}
+		return response;
 	}
 
 	private ActionResponse refresh(ManagementRequest request) {

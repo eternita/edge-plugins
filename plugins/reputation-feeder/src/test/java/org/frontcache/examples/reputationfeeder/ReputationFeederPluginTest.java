@@ -160,8 +160,11 @@ public class ReputationFeederPluginTest extends PluginContract {
 		// applied to the running plugin, which fetches at once - from the test's server, which answers 404
 		return List.of("", "feeds = []",
 				"feeds = [\n { source = tor-exits }\n { source = spamhaus-drop }\n { source = spamhaus-drop-v6, list = spamhaus-drop }\n"
-						+ " { source = aws, list = datacenter }\n { source = gcp, list = datacenter }\n]\n"
+						+ " { source = aws, list = datacenter }\n { source = gcp, list = datacenter }\n"
+						+ " { source = azure, list = datacenter }\n]\n"
 						+ "never = [\"203.0.113.0/24\", \"2001:db8:40::/48\"]\ntimeout = 2s",
+				"feeds = [ { source = azure, name = azure-eu, tags = [AzureCloud.westeurope, AzureCloud.northeurope], except-tags = [] } ]",
+				"feeds = [ { name = az, url = \"https://mirror.example/ServiceTags_Public.json\", format = azure } ]",
 				"feeds = [ { name = a.b_c-1, url = \"http://localhost:9/a\", format = text, every = 1m, max-age = 2m } ]",
 				"feeds = [ { source = aws, name = aws-eu, regions = [eu-west-1, eu-central-1], services = [EC2, S3],"
 						+ " except-services = [], every = 1h, max-age = 2h, min-entries = 1, max-entries = 100 } ]",
@@ -178,7 +181,6 @@ public class ReputationFeederPluginTest extends PluginContract {
 				"feeds = \"tor-exits\"",
 				"feeds = [ \"tor-exits\" ]",
 				"feeds = [ { source = tor } ]",
-				"feeds = [ { source = azure } ]",
 				"feeds = [ { source = tor-exits, format = text } ]",
 				"feeds = [ { source = tor-exits }, { source = tor-exits } ]",
 				"feeds = [ { source = tor-exits, sorce = x } ]",
@@ -213,6 +215,11 @@ public class ReputationFeederPluginTest extends PluginContract {
 				"feeds = [ { source = tor-exits, services = [EC2] } ]",
 				"feeds = [ { source = gcp, regions = [us-east-1] } ]",
 				"feeds = [ { source = aws, scopes = [us-east1] } ]",
+				"feeds = [ { source = aws, tags = [AzureCloud] } ]",
+				"feeds = [ { source = azure, services = [EC2] } ]",
+				"feeds = [ { source = azure, tags = [] } ]",
+				"feeds = [ { source = azure, tags = [AzureTrafficManager] } ]",
+				"feeds = [ { source = azure, every = 30m } ]",
 				"feeds = [ { source = aws, services = [] } ]",
 				"feeds = [ { source = aws, services = [CLOUDFRONT] } ]",
 				"feeds = [ { source = aws, services = [EC2], except-services = [EC2] } ]",
@@ -661,8 +668,8 @@ public class ReputationFeederPluginTest extends PluginContract {
 
 		FeederConfig.Feed aws = config.feed("aws");
 		assertEquals("https://ip-ranges.amazonaws.com/ip-ranges.json", aws.url().toString());
-		assertEquals(List.of("EC2"), aws.services());
-		assertTrue(aws.exceptServices().containsAll(List.of("ROUTE53_HEALTHCHECKS", "CLOUDFRONT", "GLOBALACCELERATOR")));
+		assertEquals(List.of("EC2"), aws.include());
+		assertTrue(aws.except().containsAll(List.of("ROUTE53_HEALTHCHECKS", "CLOUDFRONT", "GLOBALACCELERATOR")));
 		assertEquals(Duration.ofDays(30), aws.maxAge());
 		assertEquals("https://www.gstatic.com/ipranges/cloud.json", config.feed("gcp").url().toString());
 		assertEquals(FeederConfig.Format.PREFIXES, config.feed("gcp").format());
@@ -674,6 +681,18 @@ public class ReputationFeederPluginTest extends PluginContract {
 		assertEquals(FeederConfig.Format.SPAMHAUS, mirrored.format());
 
 		assertTrue(FeederConfig.parse(PluginHarness.parseConfig("", "conf/reputation-feeder.conf")).feeds().isEmpty());
+
+		// azure: Microsoft's page, which links to the file; a mirror is the file itself
+		FeederConfig azures = FeederConfig.parse(PluginHarness.parseConfig("feeds = [\n { source = azure }\n"
+				+ " { source = azure, name = mirrored, url = \"https://mirror.example/tags.json\" }\n]", "conf/reputation-feeder.conf"));
+		FeederConfig.Feed azure = azures.feed("azure");
+		assertEquals("https://www.microsoft.com/en-us/download/details.aspx?id=56519", azure.url().toString());
+		assertTrue(azure.discover());
+		assertEquals(FeederConfig.Format.AZURE, azure.format());
+		assertEquals(List.of("AzureCloud"), azure.include());
+		assertTrue(azure.except().containsAll(List.of("AzureFrontDoor.Frontend", "AzureFrontDoor.Backend", "AzureTrafficManager")));
+		assertEquals(Duration.ofDays(30), azure.maxAge());
+		assertFalse(azures.feed("mirrored").discover());
 	}
 
 	@Test
@@ -726,6 +745,181 @@ public class ReputationFeederPluginTest extends PluginContract {
 		clock.advance(Duration.ofMinutes(2));
 		assertEquals(ActionResponse.RESPONSE_STATUS_OK, refresh("spamhaus-drop").getResponseStatus());
 		await("spamhaus-drop again", () -> hits.get() == fetched + 2);
+	}
+
+	// ---- azure: a page that links to the file ---------------------------------------------------------------------------
+
+	private static final String AZURE_PAGE = "/routed/www.microsoft.com/en-us/download/details.aspx";
+	private static final String AZURE_FILES = "https://download.microsoft.com/download/7/1/d/71d8/ServiceTags_Public_";
+
+	private static String page(String... dates) {
+		StringBuilder html = new StringBuilder("<html><body><a href=\"https://www.example.com/ServiceTags_Public_20991231.json\">ad</a>");
+		for (String date : dates)
+			html.append("<a href=\"").append(AZURE_FILES).append(date).append(".json\">Download</a>");
+		return html.append("</body></html>").toString();
+	}
+
+	private static String file(String date) {
+		return "/routed/download.microsoft.com/download/7/1/d/71d8/ServiceTags_Public_" + date + ".json";
+	}
+
+	@Test
+	public void azuresFileIsFoundOnMicrosoftsPageAndFetchedOnlyWhenItIsANewOne() throws Exception {
+		answers.put(AZURE_PAGE, Answer.ok(page("20261130", "20261207")));
+		answers.put(file("20261207"), Answer.ok(FormatsTest.AZURE));
+		configure("{ source = azure, min-entries = 1 }");
+		awaitSettled("azure");
+		assertNull(status().feed("azure").lastError(), status().feed("azure").lastError());
+		assertEquals(List.of("198.51.100.0/24", "203.0.113.128/25", "203.0.113.0/26", "2001:db8:6000::/37", "2001:db8:6c00::/38",
+				"2001:db8:6a00::/39", "2001:db8:6900::/40"), blocks("azure"));
+		assertEquals("430 ServiceTags_Public_20261207.json", status().feed("azure").token());
+		assertEquals("the page and the newest file - never the older one, never another host's", 2, hits.get());
+
+		// the same file on the page again: confirmed, and not downloaded
+		String validUntil = status().feed("azure").validUntil();
+		clock.advance(Duration.ofMinutes(11));
+		assertEquals(ActionResponse.RESPONSE_STATUS_OK, refresh("azure").getResponseStatus());
+		await("the page again", () -> 3 == hits.get() && settled("azure"));
+		assertEquals(1, status().feed("azure").unchanged());
+		assertEquals(1, status().feed("azure").fetched());
+		assertNotEquals(validUntil, status().feed("azure").validUntil());
+
+		// a newer file: fetched
+		answers.put(AZURE_PAGE, Answer.ok(page("20261207", "20261214")));
+		answers.put(file("20261214"), Answer.ok(FormatsTest.AZURE.replace("\"changeNumber\": 430", "\"changeNumber\": 431")
+				.replace("\"198.51.100.0/24\", \"203.0.113.0/24\"", "\"198.51.100.0/23\", \"203.0.113.0/24\"")));
+		clock.advance(Duration.ofMinutes(11));
+		refresh("azure");
+		await("the new file", () -> blocks("azure").contains("198.51.100.0/23"));
+		awaitSettled("azure");
+		assertEquals("431 ServiceTags_Public_20261214.json", status().feed("azure").token());
+		assertEquals(5, hits.get());
+
+		// a page without the link (a redesign): the feed keeps what it holds, and says what to do
+		List<String> held = blocks("azure");
+		answers.put(AZURE_PAGE, Answer.ok("<html>Download <a href=\"/en-us/download/confirmation.aspx?id=56519\">here</a></html>"));
+		clock.advance(Duration.ofMinutes(11));
+		refresh("azure");
+		await("an error", () -> null != status().feed("azure").lastError() && settled("azure"));
+		assertTrue(status().feed("azure").lastError(), status().feed("azure").lastError().contains("no ServiceTags_Public link on the page"));
+		assertEquals(1, status().feed("azure").refused());
+		assertEquals(held, blocks("azure"));
+		assertEquals(6, hits.get());
+
+		// a mirror is the file itself: no page is read
+		answers.put("/mirror/tags.json", Answer.ok(FormatsTest.AZURE));
+		configure("{ source = azure, url = \"" + base + "/mirror/tags.json\", min-entries = 1 }");
+		await("the mirror", () -> blocks("azure").contains("198.51.100.0/24") && settled("azure"));
+		assertEquals("430", status().feed("azure").token());
+		assertEquals(7, hits.get());
+	}
+
+	// ---- lookup, meters ------------------------------------------------------------------------------------------------
+
+	private FeederLookupResponse lookup(String address) throws IOException {
+		return (FeederLookupResponse) harness.call(FakeManagementRequest.of(ReputationFeederPlugin.LOOKUP).parameter("address", address));
+	}
+
+	@Test
+	public void aLookupNamesTheFeedsTheBlocksAndWhatTheSourceSaysOfThem() throws Exception {
+		answers.put("/drop.json", Answer.ok(FormatsTest.DROP));
+		answers.put("/aws.json", Answer.ok(FormatsTest.AWS));
+		configure(feed("drop", "drop", "/drop.json", "spamhaus", ", max-age = 2h"), feed("aws", "datacenter", "/aws.json", "aws", ""),
+				"never = [\"198.18.0.7\"]");
+		awaitSettled("drop", "aws");
+
+		// one address, two feeds: a listing's id from one, a region and service from the other
+		FeederLookupResponse both = lookup("198.51.100.9");
+		assertEquals(ActionResponse.RESPONSE_STATUS_OK, both.getResponseStatus());
+		assertEquals("198.51.100.9", both.getAddress());
+		assertEquals(List.of(new FeederLookupResponse.Hit("drop", null, "lists/drop.txt", "198.51.100.0/24", "SBL000001", true, null),
+				new FeederLookupResponse.Hit("aws", null, "lists/datacenter.txt", "198.51.100.0/24", "eu-west-1 EC2", true, null)),
+				both.getHits());
+		assertEquals("SBL000003", lookup("2001:db8:5000::1").getHits().get(0).label());
+
+		// a health checker's address was cut out of aws's block: only the other feed holds it
+		assertEquals(List.of("drop"), lookup("203.0.113.70").getHits().stream().map(FeederLookupResponse.Hit::feed).toList());
+		assertEquals(List.of("203.0.113.0/25", "203.0.113.0/26"),
+				lookup("203.0.113.7").getHits().stream().map(FeederLookupResponse.Hit::block).toList());
+		assertTrue("CloudFront's half of aws's block is held by no feed", lookup("192.0.2.1").getHits().isEmpty());
+
+		// held by the feed, and vouched for: not on the list
+		FeederLookupResponse vouched = lookup("198.18.0.7");
+		assertEquals(1, vouched.getHits().size());
+		assertFalse(vouched.getHits().get(0).listed());
+		assertTrue(vouched.getHits().get(0).note(), vouched.getHits().get(0).note().contains("never"));
+		assertTrue(lookup("198.18.0.8").getHits().get(0).listed());
+
+		// an expired feed's block is named, and not listed
+		clock.advance(Duration.ofHours(3));
+		plugin().sweep();
+		FeederLookupResponse expired = lookup("198.51.100.9");
+		assertFalse(expired.getHits().get(0).listed());
+		assertTrue(expired.getHits().get(0).note().contains("expired"));
+		assertTrue("aws is good for a week", expired.getHits().get(1).listed());
+
+		for (String bad : List.of("", "example.com", "198.51.100.0/24", "198.51.100"))
+			assertEquals("'" + bad + "'", ActionResponse.RESPONSE_STATUS_ERROR, harness.call(FakeManagementRequest
+					.of(ReputationFeederPlugin.LOOKUP).parameter("address", bad)).getResponseStatus());
+		assertEquals(ActionResponse.RESPONSE_STATUS_ERROR, harness.call(ReputationFeederPlugin.LOOKUP).getResponseStatus());
+
+		// the labels are kept with the feed's result: another process on the same home still has them
+		harness.stop(true);
+		TestPluginContext context = new TestPluginContext(harness.manifest(), harness.context().frontcacheHome());
+		ReputationFeederPlugin second = new ReputationFeederPlugin(clock, route, () -> 0.0);
+		second.configure(PluginHarness.parseConfig(lastConfig, "conf/reputation-feeder.conf"));
+		context.newScheduler();
+		second.start(context);
+		try {
+			FeederLookupResponse again = (FeederLookupResponse) second.managementActions().get(ReputationFeederPlugin.LOOKUP)
+					.handle(FakeManagementRequest.of(ReputationFeederPlugin.LOOKUP).parameter("address", "203.0.113.200"));
+			assertEquals(List.of(new FeederLookupResponse.Hit("aws", null, "lists/datacenter.txt", "203.0.113.128/25", "us-east-1 EC2",
+					true, null)), again.getHits());
+		} finally {
+			second.stop(true);
+			context.close();
+		}
+	}
+
+	@Test
+	public void theMetersAreReadAtScrapeTimeAndFollowTheConfig() throws Exception {
+		io.micrometer.core.instrument.simple.SimpleMeterRegistry registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		plugin().bindMeters(registry);   // before any feed is configured, as a node's exporter may
+		assertTrue(registry.getMeters().isEmpty());
+
+		answers.put("/a.txt", Answer.ok("198.51.100.0/24\n203.0.113.7\n"));
+		configure(feed("a", "one", "/a.txt", "text", ", max-age = 2h"), feed("late", "one", "/missing.txt", "text", ""),
+				"never = [\"198.51.100.9\"]");
+		awaitSettled("a", "late");
+		assertEquals(2, registry.get("reputation.feed.entries").tag("feed", "a").gauge().value(), 0);
+		assertEquals(0, registry.get("reputation.feed.entries").tag("feed", "late").gauge().value(), 0);
+		assertEquals(0, registry.get("reputation.feed.age.seconds").tag("feed", "a").gauge().value(), 0);
+		assertTrue("nothing held has no age", Double.isNaN(registry.get("reputation.feed.age.seconds").tag("feed", "late").gauge().value()));
+		assertEquals(1, registry.get("reputation.feed.fetches").tag("feed", "a").tag("outcome", "ok").functionCounter().count(), 0);
+		assertEquals(1, registry.get("reputation.feed.fetches").tag("feed", "late").tag("outcome", "failed").functionCounter().count(), 0);
+		assertEquals(0, registry.get("reputation.feed.fetches").tag("feed", "a").tag("outcome", "refused").functionCounter().count(), 0);
+		assertEquals("a /24 without one address is eight blocks, and the single address", 9,
+				registry.get("reputation.list.blocks").tag("list", "one").gauge().value(), 0);
+		assertEquals(1, registry.get("reputation.list.protected").tag("list", "one").gauge().value(), 0);
+
+		clock.advance(Duration.ofSeconds(90));
+		assertEquals(90, registry.get("reputation.feed.age.seconds").tag("feed", "a").gauge().value(), 0);
+		assertEquals(0, registry.get("reputation.feed.expired").tag("feed", "a").gauge().value(), 0);
+		clock.advance(Duration.ofHours(2));
+		plugin().sweep();
+		assertEquals(1, registry.get("reputation.feed.expired").tag("feed", "a").gauge().value(), 0);
+		assertEquals(0, registry.get("reputation.list.blocks").tag("list", "one").gauge().value(), 0);
+
+		// a reload: series of a feed and a list the config no longer names go, the new ones come
+		configure(feed("a", "two", "/a.txt", "text", ", max-age = 2h"));
+		assertNull(registry.find("reputation.feed.entries").tag("feed", "late").gauge());
+		assertNull(registry.find("reputation.list.blocks").tag("list", "one").gauge());
+		assertNotNull(registry.find("reputation.list.blocks").tag("list", "two").gauge());
+		assertEquals("a feed's three gauges and four counters, a list's two gauges", 7 + 2, registry.getMeters().size());
+
+		// a registry that is not Micrometer's: no meters, and nothing else stops
+		plugin().bindMeters("not a registry");
+		assertNotNull(status().feed("a"));
 	}
 
 	@Test

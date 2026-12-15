@@ -46,7 +46,10 @@ public class FormatsTest {
 			    {"ip_prefix": "192.0.2.0/25", "region": "GLOBAL", "service": "CLOUDFRONT", "network_border_group": "GLOBAL"},
 			    {"ip_prefix": "192.0.2.0/24", "region": "us-east-1", "service": "EC2", "network_border_group": "us-east-1"},
 			    {"ip_prefix": "192.0.2.128/25", "region": "ap-south-1", "service": "S3", "network_border_group": "ap-south-1"},
-			    {"ip_prefix": "198.18.0.0/24", "region": "ap-south-1", "service": "EC2", "network_border_group": "ap-south-1"}
+			    {"ip_prefix": "198.18.0.0/24", "region": "ap-south-1", "service": "EC2", "network_border_group": "ap-south-1"},
+			    {"ip_prefix": "198.19.1.0/24", "region": "us-east-1", "service": "ROUTE53_HEALTHCHECKS_PUBLISHING", "network_border_group": "us-east-1"},
+			    {"ip_prefix": "198.19.2.0/24", "region": "GLOBAL", "service": "CLOUDFRONT_ORIGIN_FACING", "network_border_group": "GLOBAL"},
+			    {"ip_prefix": "198.19.3.0/24", "region": "GLOBAL", "service": "GLOBALACCELERATOR", "network_border_group": "GLOBAL"}
 			  ],
 			  "ipv6_prefixes": [
 			    {"ipv6_prefix": "2001:db8:1000::/40", "region": "eu-west-1", "service": "EC2", "network_border_group": "eu-west-1"},
@@ -169,8 +172,8 @@ public class FormatsTest {
 	}
 
 	private static Formats.Parsed parse(FeederConfig.Feed feed, String body, int minEntries) throws Exception {
-		FeederConfig.Feed small = new FeederConfig.Feed(feed.name(), feed.source(), feed.url(), feed.format(), feed.list(),
-				feed.every(), feed.maxAge(), feed.gap(), minEntries, feed.maxEntries(), feed.services(), feed.exceptServices(),
+		FeederConfig.Feed small = new FeederConfig.Feed(feed.name(), feed.source(), feed.url(), feed.discover(), feed.format(),
+				feed.list(), feed.every(), feed.maxAge(), feed.gap(), minEntries, feed.maxEntries(), feed.include(), feed.except(),
 				feed.regions(), feed.scopes());
 		return parse(small, body);
 	}
@@ -207,6 +210,116 @@ public class FormatsTest {
 		refused(aws, AWS.replace("198.18.0.0/24", "not-a-block"), "no ip_prefix that is a CIDR block");
 		refused(aws, AWS.replace("2001:db8:1000::/40", "2001:db8:1000::/400"), "no ipv6_prefix that is a CIDR block");
 		refused(custom("aws", ", services = [S3], except-services = [EC2]"), AWS, "an empty list is never taken");
+		// an excepted service the file no longer has would put its addresses on the list
+		refused(custom("aws", ", except-services = [CLOUDFRONT, GLOBALACCELERATOR_V2]"), AWS, "no service 'GLOBALACCELERATOR_V2'");
+		refused(aws, AWS.replace("ROUTE53_HEALTHCHECKS_PUBLISHING", "R53_HC_PUBLISHING"), "no service 'ROUTE53_HEALTHCHECKS_PUBLISHING'");
+	}
+
+	// ---- azure -----------------------------------------------------------------------------------------------------
+
+	/** Azure's service tags file: its keys and nesting, with tags as the real file names them. */
+	static final String AZURE = """
+			{
+			  "changeNumber": 430,
+			  "cloud": "Public",
+			  "values": [
+			    {"name": "ActionGroup", "id": "ActionGroup", "properties": {"changeNumber": 60, "region": "", "regionId": 0,
+			      "platform": "Azure", "systemService": "ActionGroup", "addressPrefixes": ["not-read", 42], "networkFeatures": ["API"]}},
+			    {"name": "AzureCloud", "id": "AzureCloud", "properties": {"changeNumber": 324, "region": "", "regionId": 0,
+			      "platform": "Azure", "systemService": "", "addressPrefixes": ["198.51.100.0/24", "203.0.113.0/24", "192.0.2.0/25",
+			      "2001:db8:6000::/36"], "networkFeatures": ["API", "NSG"]}},
+			    {"name": "AzureCloud.westeurope", "id": "AzureCloud.westeurope", "properties": {"changeNumber": 7, "region": "westeurope",
+			      "regionId": 18, "platform": "Azure", "systemService": "", "addressPrefixes": ["198.51.100.0/24"], "networkFeatures": []}},
+			    {"name": "AzureFrontDoor.Frontend", "id": "AzureFrontDoor.Frontend", "properties": {"changeNumber": 3, "region": "",
+			      "regionId": 0, "platform": "Azure", "systemService": "", "addressPrefixes": ["203.0.113.64/26"], "networkFeatures": []}},
+			    {"name": "AzureFrontDoor.Backend", "id": "AzureFrontDoor.Backend", "properties": {"changeNumber": 3, "region": "",
+			      "regionId": 0, "platform": "Azure", "systemService": "", "addressPrefixes": ["192.0.2.0/24", "2001:db8:6800::/40"],
+			      "networkFeatures": []}},
+			    {"name": "AzureFrontDoor.FirstParty", "id": "AzureFrontDoor.FirstParty", "properties": {"changeNumber": 3, "region": "",
+			      "regionId": 0, "platform": "Azure", "systemService": "AzureFrontDoor", "addressPrefixes": ["198.19.4.0/24"],
+			      "networkFeatures": []}},
+			    {"name": "AzureTrafficManager", "id": "AzureTrafficManager", "properties": {"changeNumber": 3, "region": "",
+			      "regionId": 0, "platform": "Azure", "systemService": "AzureTrafficManager", "addressPrefixes": ["198.19.5.0/24"],
+			      "networkFeatures": []}},
+			    {"name": "ApplicationInsightsAvailability", "id": "ApplicationInsightsAvailability", "properties": {"changeNumber": 3,
+			      "region": "", "regionId": 0, "platform": "Azure", "systemService": "ApplicationInsightsAvailability",
+			      "addressPrefixes": ["198.19.6.0/24"], "networkFeatures": []}}
+			  ]
+			}
+			""";
+
+	@Test
+	public void azureTakesTheDatacenterTagWithoutFrontDoorsAndTheProbesAddresses() throws Exception {
+		// the preset asks for 500 blocks; the sample holds a handful
+		Formats.Parsed cloud = parse(feed("{ source = azure }"), AZURE, 1);
+		// 203.0.113.0/24 holds a Front Door /26; 192.0.2.0/25 lies in Front Door's backend /24; the /36 holds its /40
+		assertEquals(List.of("198.51.100.0/24", "203.0.113.128/25", "203.0.113.0/26", "2001:db8:6000::/37", "2001:db8:6c00::/38",
+				"2001:db8:6a00::/39", "2001:db8:6900::/40"), texts(cloud));
+		assertEquals("430", cloud.token());
+		assertEquals("AzureCloud", cloud.labels().get(Block.parse("203.0.113.0/26")));
+
+		assertEquals(List.of("198.51.100.0/24"), texts(parse(custom("azure", ", tags = [AzureCloud.westeurope]"), AZURE)));
+		assertEquals(List.of("198.51.100.0/24", "203.0.113.0/24", "192.0.2.0/25", "2001:db8:6000::/36"),
+				texts(parse(custom("azure", ", except-tags = []"), AZURE)));
+		// a tag nobody asked for is not read - ActionGroup's entries are not addresses, and that is not this feed's concern
+		assertEquals(List.of("198.19.5.0/24"), texts(parse(custom("azure", ", tags = [AzureTrafficManager], except-tags = []"), AZURE)));
+	}
+
+	@Test
+	public void anAzureFileInAnotherShapeOrWithoutANamedTagIsRefused() throws Exception {
+		FeederConfig.Feed azure = custom("azure", "");
+		refused(azure, AWS, "no \"values\" list");
+		refused(azure, "{\"values\": [{\"id\": \"x\"}]}", "has no name");
+		refused(custom("azure", ", tags = [AzureCloud.mars]"), AZURE, "no tag 'AzureCloud.mars'");
+		refused(azure, AZURE.replace("AzureTrafficManager", "AzureTrafficMgr"), "no tag 'AzureTrafficManager'");
+		refused(custom("azure", ", tags = [ActionGroup]"), AZURE, "the tag 'ActionGroup' has an address prefix that is not a CIDR block");
+		refused(azure, AZURE.replace("\"addressPrefixes\": [\"198.19.5.0/24\"]", "\"prefixes\": []"), "the tag 'AzureTrafficManager' has no addressPrefixes");
+		refused(azure, AZURE.substring(0, AZURE.length() / 2), "not JSON");
+		refused(custom("azure", ", tags = [AzureFrontDoor.Frontend], except-tags = [AzureCloud]"), AZURE, "an empty list is never taken");
+	}
+
+	@Test
+	public void onlyTheNewestServiceTagsLinkOnMicrosoftsDownloadHostIsTakenFromThePage() throws Exception {
+		String old = "https://download.microsoft.com/download/7/1/d/71d86715-5596-4529-9b13-da13a5de5b63/ServiceTags_Public_20261130.json";
+		String current = "https://download.microsoft.com/download/7/1/d/71d86715-5596-4529-9b13-da13a5de5b63/ServiceTags_Public_20261207.json";
+		String page = "<html><a href=\"" + old + "\">old</a> <a href=\"" + current + "\">Download</a> <a href=\"" + current
+				+ "\">again</a> <a href=\"https://download.microsoft.com/download/x/ServiceTags_China_20271231.json\">china</a></html>";
+		assertEquals(current, Formats.azureFile(page.getBytes(StandardCharsets.UTF_8)).toString());
+		assertEquals("ServiceTags_Public_20261207.json", Formats.fileName(Formats.azureFile(page.getBytes(StandardCharsets.UTF_8))));
+
+		for (String link : List.of("https://download.example.com/download/a/ServiceTags_Public_20261207.json",
+				"http://download.microsoft.com/download/a/ServiceTags_Public_20261207.json",
+				"https://download.microsoft.com.evil.example/download/a/ServiceTags_Public_20261207.json",
+				"https://download.microsoft.com/download/a/../../etc/ServiceTags_Public_20261207.json",
+				"https://download.microsoft.com/download/a/ServiceTags_Public_latest.json",
+				"https://download.microsoft.com/download/a/ServiceTags_Public_20261207.exe",
+				"https://download.microsoft.com/other/a/ServiceTags_Public_20261207.json",
+				"https://download.microsoft.com/download/a/?next=ServiceTags_Public_20261207.json", "no link at all"))
+		{
+			try {
+				fail("taken from a page, and should not be: " + Formats.azureFile(("<a href=\"" + link + "\">x</a>").getBytes(StandardCharsets.UTF_8)));
+			} catch (Formats.Refused e) {
+				assertTrue(e.getMessage(), e.getMessage().contains("no ServiceTags_Public link on the page"));
+			}
+		}
+	}
+
+	// ---- labels ----------------------------------------------------------------------------------------------------
+
+	@Test
+	public void whatTheSourceSaysOfABlockIsKeptForALookupAndWhatIsLeftOfABlockKeepsIt() throws Exception {
+		assertEquals("SBL000002", parse(custom("spamhaus", ""), DROP).labels().get(Block.parse("203.0.113.0/25")));
+		assertEquals("us-east1", parse(custom("prefixes", ""), GCP).labels().get(Block.parse("203.0.113.0/24")));
+		Formats.Parsed text = parse(custom("text", ""), "198.51.100.0/24 ; SBL1\n203.0.113.7\n192.0.2.9 # a\tnote \u0007here\n");
+		assertEquals("SBL1", text.labels().get(Block.parse("198.51.100.0/24")));
+		assertNull(text.labels().get(Block.parse("203.0.113.7")));
+		assertEquals("one line of printable ASCII", "a?note ?here", text.labels().get(Block.parse("192.0.2.9")));
+
+		Formats.Parsed aws = parse(feed("{ source = aws }"), AWS, 1);
+		assertEquals("eu-west-1 EC2", aws.labels().get(Block.parse("198.51.100.0/24")));
+		assertEquals("us-east-1 EC2", aws.labels().get(Block.parse("203.0.113.128/25")));
+		assertEquals("us-east-1 EC2", aws.labels().get(Block.parse("203.0.113.0/26")));
+		assertEquals(aws.blocks().size(), aws.labels().size());
 	}
 
 	// ---- spamhaus ----------------------------------------------------------------------------------------------------

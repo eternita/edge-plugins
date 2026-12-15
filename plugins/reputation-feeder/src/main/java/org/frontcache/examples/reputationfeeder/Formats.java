@@ -19,6 +19,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -46,10 +48,44 @@ final class Formats {
 	 * What a body held.
 	 *
 	 * @param blocks  each block once, in the file's order, after the feed's filters
+	 * @param labels  what the file says of a block, where it says anything - a listing's id, a region and service, a
+	 *                tag; for {@code reputation-feeder-lookup}, never written to a list
 	 * @param token   the publisher's own version of the file (a sync token, a timestamp), or null
 	 * @param notices lines the publisher asks to keep with the data - a copyright and its date
 	 */
-	record Parsed(List<Block> blocks, String token, List<String> notices) {
+	record Parsed(List<Block> blocks, Map<Block, String> labels, String token, List<String> notices) {
+	}
+
+	/** The blocks of one result as they are read: each once, the first label kept, equal labels one string. */
+	private static final class Taken {
+		private final Map<Block, String> blocks = new LinkedHashMap<>();
+		private final Map<String, String> strings = new HashMap<>();
+
+		void add(Block block, String label) {
+			String l = (null == label || label.isBlank()) ? null : ReputationFeederPlugin.plain(label, 80);
+			blocks.putIfAbsent(block, (null == l) ? null : strings.computeIfAbsent(l, x -> x));
+		}
+
+		/** Each block without the addresses of {@code except}; what is left of a block keeps its label. */
+		Taken minus(List<Block> except) {
+			if (except.isEmpty())
+				return this;
+			Taken left = new Taken();
+			blocks.forEach((block, label) -> {
+				for (Block piece : block.minusAll(except))
+					left.add(piece, label);
+			});
+			return left;
+		}
+
+		Parsed parsed(String token, List<String> notices) {
+			Map<Block, String> labels = new HashMap<>();
+			blocks.forEach((block, label) -> {
+				if (null != label)
+					labels.put(block, label);
+			});
+			return new Parsed(new ArrayList<>(blocks.keySet()), labels, token, notices);
+		}
 	}
 
 	private Formats() {
@@ -60,8 +96,9 @@ final class Formats {
 		Parsed parsed = switch (feed.format()) {
 			case TEXT -> text(text);
 			case PREFIXES -> prefixes(text, feed.scopes());
-			case AWS -> aws(text, feed.services(), feed.exceptServices(), feed.regions());
+			case AWS -> aws(text, feed.include(), feed.except(), feed.regions());
 			case SPAMHAUS -> spamhaus(text);
+			case AZURE -> azure(text, feed.include(), feed.except());
 		};
 		check(parsed.blocks(), feed);
 		return parsed;
@@ -91,24 +128,28 @@ final class Formats {
 	// ---- text: one address or block per line --------------------------------------------------------------------
 
 	static Parsed text(String text) throws Refused {
-		Set<Block> blocks = new LinkedHashSet<>();
+		Taken taken = new Taken();
 		int number = 0;
 		for (String line : text.split("\n", -1))
 		{
 			number++;
 			String entry = line;
+			String label = null;
 			int comment = firstOf(entry, '#', ';');
 			if (-1 < comment)
+			{
+				label = entry.substring(comment + 1).strip();   // "1.10.16.0/20 ; SBL256894"
 				entry = entry.substring(0, comment);
+			}
 			entry = entry.strip();
 			if (entry.isEmpty())
 				continue;
 			Block block = Block.parse(entry);
 			if (null == block)
 				throw new Refused("line " + number + " is not an address or a CIDR block");
-			blocks.add(block);
+			taken.add(block, label);
 		}
-		return new Parsed(new ArrayList<>(blocks), null, List.of());
+		return taken.parsed(null, List.of());
 	}
 
 	private static int firstOf(String s, char a, char b) {
@@ -123,7 +164,7 @@ final class Formats {
 		Map<?, ?> root = object(json);
 		if (!(root.get("prefixes") instanceof List<?> entries))
 			throw new Refused("the answer has no \"prefixes\" list");
-		Set<Block> blocks = new LinkedHashSet<>();
+		Taken taken = new Taken();
 		Set<String> seen = new LinkedHashSet<>();
 		for (Object entry : entries)
 		{
@@ -133,17 +174,14 @@ final class Formats {
 			Block block = (prefix instanceof String s) ? Block.parse(s) : null;
 			if (null == block)
 				throw new Refused("a \"prefixes\" entry has no ipv4Prefix or ipv6Prefix that is a CIDR block");
-			if (!scopes.isEmpty())
-			{
-				String scope = string(e.get("scope"));
-				seen.add(scope);
-				if (!scopes.contains(scope))
-					continue;
-			}
-			blocks.add(block);
+			String scope = string(e.get("scope"));
+			seen.add(scope);
+			if (!scopes.isEmpty() && !scopes.contains(scope))
+				continue;
+			taken.add(block, scope);
 		}
 		named(scopes, seen, "scope");
-		return new Parsed(new ArrayList<>(blocks), string(root.get("syncToken")), List.of());
+		return taken.parsed(string(root.get("syncToken")), List.of());
 	}
 
 	// ---- aws: ip-ranges.json ----------------------------------------------------------------------------------------
@@ -155,7 +193,7 @@ final class Formats {
 		// ipv6_prefixes may be absent: a mirror that keeps IPv4 only is still that file
 		List<?> v6 = (root.get("ipv6_prefixes") instanceof List<?> list) ? list : List.of();
 
-		Set<Block> taken = new LinkedHashSet<>();
+		Taken taken = new Taken();
 		List<Block> excepted = new ArrayList<>();
 		Set<String> seenServices = new LinkedHashSet<>();
 		Set<String> seenRegions = new LinkedHashSet<>();
@@ -177,17 +215,83 @@ final class Formats {
 				if (except.contains(service))
 					excepted.add(block);
 				else if (services.contains(service) && (regions.isEmpty() || regions.contains(region)))
-					taken.add(block);
+					taken.add(block, region + " " + service);
 			}
 		}
 		named(services, seenServices, "service");
+		// an excepted service the file no longer has would put its addresses ON the list - the one way a renamed
+		// name restricts more instead of less
+		named(except, seenServices, "service");
 		named(regions, seenRegions, "region");
 		// cut out exactly: AWS announces whole /11s for EC2 with a health checker's /26 inside - leaving such a block
 		// out whole lost over a fifth of EC2's addresses (measured on the file of 2026-12-15)
-		Set<Block> blocks = new LinkedHashSet<>();
-		for (Block block : taken)
-			blocks.addAll(block.minusAll(excepted));
-		return new Parsed(new ArrayList<>(blocks), string(root.get("syncToken")), List.of());
+		return taken.minus(excepted).parsed(string(root.get("syncToken")), List.of());
+	}
+
+	// ---- azure: ServiceTags_Public_<date>.json -------------------------------------------------------------------------
+
+	static Parsed azure(String json, List<String> tags, List<String> except) throws Refused {
+		Map<?, ?> root = object(json);
+		if (!(root.get("values") instanceof List<?> values))
+			throw new Refused("the answer has no \"values\" list");
+		Taken taken = new Taken();
+		List<Block> excepted = new ArrayList<>();
+		Set<String> seen = new LinkedHashSet<>();
+		for (Object value : values)
+		{
+			if (!(value instanceof Map<?, ?> v) || !(v.get("name") instanceof String name))
+				throw new Refused("an entry of \"values\" has no name");
+			seen.add(name);
+			boolean excepts = except.contains(name);
+			if (!excepts && !tags.contains(name))
+				continue;   // the file holds some hundred thousand prefixes of tags nobody asked for: not read
+			if (!(v.get("properties") instanceof Map<?, ?> properties)
+					|| !(properties.get("addressPrefixes") instanceof List<?> prefixes))
+				throw new Refused("the tag '" + name + "' has no addressPrefixes list");
+			for (Object prefix : prefixes)
+			{
+				Block block = (prefix instanceof String s) ? Block.parse(s) : null;
+				if (null == block)
+					throw new Refused("the tag '" + name + "' has an address prefix that is not a CIDR block");
+				if (excepts)
+					excepted.add(block);
+				else
+					taken.add(block, name);
+			}
+		}
+		named(tags, seen, "tag");
+		named(except, seen, "tag");
+		return taken.minus(excepted).parsed(string(root.get("changeNumber")), List.of());
+	}
+
+	/** The file's own address on Microsoft's download host - and nothing else a page may link to. */
+	private static final java.util.regex.Pattern AZURE_FILE = java.util.regex.Pattern.compile(
+			"https://download\\.microsoft\\.com/download/[0-9A-Za-z/_-]{1,200}/ServiceTags_Public_(\\d{8})\\.json");
+
+	/**
+	 * The newest service tags file Microsoft's download page links to. The page is somebody else's HTML: only a link
+	 * of exactly this shape, on this host, is ever taken from it.
+	 */
+	static java.net.URI azureFile(byte[] page) throws Refused {
+		java.util.regex.Matcher link = AZURE_FILE.matcher(new String(page, StandardCharsets.ISO_8859_1));
+		String newest = null;
+		String date = "";
+		while (link.find())
+			if (link.group(1).compareTo(date) > 0)
+			{
+				date = link.group(1);
+				newest = link.group();
+			}
+		if (null == newest)
+			throw new Refused("no ServiceTags_Public link on the page - its layout changed; a mirror of the file works"
+					+ " with url = <mirror> (see the README)");
+		return java.net.URI.create(newest);
+	}
+
+	/** {@code ServiceTags_Public_20261207.json} of the file's address. */
+	static String fileName(java.net.URI file) {
+		String path = file.getPath();
+		return path.substring(path.lastIndexOf('/') + 1);
 	}
 
 	/** A filter value the file does not have is most often a renamed one - and a list quietly short of it. */
@@ -200,7 +304,7 @@ final class Formats {
 	// ---- spamhaus: one JSON object per line, the last the metadata record --------------------------------------------
 
 	static Parsed spamhaus(String ndjson) throws Refused {
-		Set<Block> blocks = new LinkedHashSet<>();
+		Taken taken = new Taken();
 		int entries = 0;
 		Map<?, ?> metadata = null;
 		int number = 0;
@@ -230,7 +334,7 @@ final class Formats {
 			if (null == block)
 				throw new Refused("line " + number + " has no cidr that is a CIDR block");
 			entries++;
-			blocks.add(block);
+			taken.add(block, (record.get("sblid") instanceof String id) ? id : null);
 		}
 		// a file cut short is otherwise a valid, shorter list
 		if (null == metadata)
@@ -251,7 +355,7 @@ final class Formats {
 			notice.append(notice.isEmpty() ? "" : " - ").append(terms);
 		if (!notice.isEmpty())
 			notices.add(notice.toString());
-		return new Parsed(new ArrayList<>(blocks), timestamp, notices);
+		return taken.parsed(timestamp, notices);
 	}
 
 	// ---- JSON --------------------------------------------------------------------------------------------------------

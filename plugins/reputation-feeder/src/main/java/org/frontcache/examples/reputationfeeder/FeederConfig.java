@@ -43,8 +43,9 @@ import com.typesafe.config.ConfigValueType;
  *   { source = tor-exits }                                # lists/tor-exits.txt
  *   { source = spamhaus-drop }                            # lists/spamhaus-drop.txt
  *   { source = spamhaus-drop-v6, list = spamhaus-drop }   # the same list
- *   { source = aws, list = datacenter }                   # lists/datacenter.txt = the two together
+ *   { source = aws, list = datacenter }                   # lists/datacenter.txt = the three together
  *   { source = gcp, list = datacenter }
+ *   { source = azure, list = datacenter }
  *   { name = hosting, list = datacenter, url = "https://mirror.example/hosting.txt", format = text }
  * ]
  * never = ["203.0.113.0/24", "2001:db8:40::/48"]   # no list may share an address with these
@@ -65,7 +66,9 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 		/** AWS's {@code ip-ranges.json}: {@code prefixes[].ip_prefix} and {@code ipv6_prefixes[].ipv6_prefix}, by service. */
 		AWS("aws", 16 * 1024 * 1024),
 		/** Spamhaus DROP: one JSON object per line, the last one the metadata record. */
-		SPAMHAUS("spamhaus", 2 * 1024 * 1024);
+		SPAMHAUS("spamhaus", 2 * 1024 * 1024),
+		/** Azure's service tags file: {@code values[].properties.addressPrefixes}, by tag name. */
+		AZURE("azure", 16 * 1024 * 1024);
 
 		private final String key;
 		private final int maxBytes;
@@ -94,11 +97,12 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 	/**
 	 * A source the plugin knows: where it is published, how it is read, how often, and what a result must look like.
 	 *
-	 * @param floor the shortest {@code every} a config may ask for while the URL is the publisher's own
-	 * @param gap   the shortest time between two attempts of any kind - schedule, restart, reload, manual refresh
+	 * @param floor    the shortest {@code every} a config may ask for while the URL is the publisher's own
+	 * @param gap      the shortest time between two attempts of any kind - schedule, restart, reload, manual refresh
+	 * @param discover the URL is a page that links to the file, whose own address changes with every publication
 	 */
 	record Preset(String name, String url, Format format, Duration every, Duration floor, Duration gap, Duration maxAge,
-			int minEntries, int maxEntries) {
+			int minEntries, int maxEntries, boolean discover) {
 	}
 
 	/**
@@ -110,18 +114,31 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 			"CLOUDFRONT_ORIGIN_FACING", "GLOBALACCELERATOR");
 	static final List<String> AWS_SERVICES = List.of("EC2");
 
+	/**
+	 * Azure tags cut out the same way: Front Door's addresses are proxies with visitors behind them (its {@code Backend}
+	 * ones are what a node behind Front Door sees every visitor as), Traffic Manager's and Application Insights'
+	 * availability tests are probes that are very often the operator's own.
+	 */
+	static final List<String> AZURE_EXCEPT = List.of("AzureFrontDoor.Frontend", "AzureFrontDoor.Backend",
+			"AzureFrontDoor.FirstParty", "AzureTrafficManager", "ApplicationInsightsAvailability");
+	/** Every datacenter public address of the public cloud. */
+	static final List<String> AZURE_TAGS = List.of("AzureCloud");
+
 	/** Spamhaus: "automated downloads must be at least one hour apart", and no more than one download a day. */
 	static final Map<String, Preset> PRESETS = presets(
 			new Preset("tor-exits", "https://check.torproject.org/torbulkexitlist", Format.TEXT, Duration.ofHours(1),
-					Duration.ofMinutes(30), Duration.ofMinutes(10), Duration.ofDays(2), 200, 10_000),
+					Duration.ofMinutes(30), Duration.ofMinutes(10), Duration.ofDays(2), 200, 10_000, false),
 			new Preset("spamhaus-drop", "https://www.spamhaus.org/drop/drop_v4.json", Format.SPAMHAUS, Duration.ofHours(24),
-					Duration.ofHours(24), Duration.ofHours(1), Duration.ofDays(7), 100, 10_000),
+					Duration.ofHours(24), Duration.ofHours(1), Duration.ofDays(7), 100, 10_000, false),
 			new Preset("spamhaus-drop-v6", "https://www.spamhaus.org/drop/drop_v6.json", Format.SPAMHAUS,
-					Duration.ofHours(24), Duration.ofHours(24), Duration.ofHours(1), Duration.ofDays(7), 1, 10_000),
+					Duration.ofHours(24), Duration.ofHours(24), Duration.ofHours(1), Duration.ofDays(7), 1, 10_000, false),
 			new Preset("aws", "https://ip-ranges.amazonaws.com/ip-ranges.json", Format.AWS, Duration.ofHours(24),
-					Duration.ofHours(1), Duration.ofMinutes(10), Duration.ofDays(30), 500, 50_000),
+					Duration.ofHours(1), Duration.ofMinutes(10), Duration.ofDays(30), 500, 50_000, false),
 			new Preset("gcp", "https://www.gstatic.com/ipranges/cloud.json", Format.PREFIXES, Duration.ofHours(24),
-					Duration.ofHours(1), Duration.ofMinutes(10), Duration.ofDays(30), 100, 50_000));
+					Duration.ofHours(1), Duration.ofMinutes(10), Duration.ofDays(30), 100, 50_000, false),
+			// the file is ServiceTags_Public_<yyyyMMdd>.json at an address that changes weekly: this page links to it
+			new Preset("azure", "https://www.microsoft.com/en-us/download/details.aspx?id=56519", Format.AZURE,
+					Duration.ofHours(24), Duration.ofHours(1), Duration.ofMinutes(10), Duration.ofDays(30), 500, 50_000, true));
 
 	private static Map<String, Preset> presets(Preset... presets) {
 		Map<String, Preset> map = new LinkedHashMap<>();
@@ -134,17 +151,20 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 	 * One feed.
 	 *
 	 * @param source     the preset's name, or null for a feed written out
+	 * @param discover   the URL is the publisher's page linking to the file (see {@link Preset}); false for a mirror
 	 * @param gap        the shortest time between two attempts (see {@link Preset})
 	 * @param minEntries a result with fewer blocks after the filters is refused - most often a renamed service
 	 * @param maxEntries a result with more is refused - a list that explodes is how a poisoned feed blocks a country
+	 * @param include    what of the file is taken: AWS {@code services}, Azure {@code tags}
+	 * @param except     whose addresses are cut out of that: AWS {@code except-services}, Azure {@code except-tags}
 	 */
-	record Feed(String name, String source, URI url, Format format, String list, Duration every, Duration maxAge,
-			Duration gap, int minEntries, int maxEntries, List<String> services, List<String> exceptServices,
+	record Feed(String name, String source, URI url, boolean discover, Format format, String list, Duration every,
+			Duration maxAge, Duration gap, int minEntries, int maxEntries, List<String> include, List<String> except,
 			List<String> regions, List<String> scopes) {
 
 		/** What a kept result was read from and with: when it differs, the result is another feed's and is dropped. */
 		String shape() {
-			return url + " " + format.key() + " services=" + services + " except=" + exceptServices + " regions=" + regions
+			return url + " " + format.key() + " include=" + include + " except=" + except + " regions=" + regions
 					+ " scopes=" + scopes;
 		}
 	}
@@ -168,7 +188,7 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 
 	private static final Set<String> KEYS = Set.of("feeds", "never", "timeout");
 	private static final Set<String> FEED_KEYS = Set.of("source", "name", "url", "format", "list", "every", "max-age",
-			"min-entries", "max-entries", "services", "except-services", "regions", "scopes");
+			"min-entries", "max-entries", "services", "except-services", "regions", "scopes", "tags", "except-tags");
 	private static final Set<String> LOOPBACK = Set.of("localhost", "127.0.0.1", "[::1]", "::1");
 
 	static FeederConfig none() {
@@ -279,7 +299,7 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 			if (!c.hasPath("url"))
 				reasons.add(at + ": url is missing - a feed without a source names where to fetch");
 			if (!c.hasPath("format"))
-				reasons.add(at + ": format is missing - text, prefixes, aws or spamhaus");
+				reasons.add(at + ": format is missing - text, prefixes, aws, azure or spamhaus");
 		}
 
 		String name = c.hasPath("name") ? text(c, "name") : source;
@@ -294,7 +314,7 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 		{
 			format = Format.of(text(c, "format"));
 			if (null == format)
-				reasons.add(at + ": format '" + text(c, "format") + "' is not text, prefixes, aws or spamhaus");
+				reasons.add(at + ": format '" + text(c, "format") + "' is not text, prefixes, aws, azure or spamhaus");
 		}
 
 		URI url = (null != preset) ? URI.create(preset.url()) : null;
@@ -337,9 +357,12 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 			reasons.add(at + ": min-entries " + minEntries + " is over max-entries " + maxEntries);
 
 		boolean aws = Format.AWS == format;
+		boolean azure = Format.AZURE == format;
 		boolean prefixes = Format.PREFIXES == format;
 		List<String> services = strings(c, "services", at + ": ", MAX_FILTER, FILTER, reasons);
-		List<String> except = strings(c, "except-services", at + ": ", MAX_FILTER, FILTER, reasons);
+		List<String> exceptServices = strings(c, "except-services", at + ": ", MAX_FILTER, FILTER, reasons);
+		List<String> tags = strings(c, "tags", at + ": ", MAX_FILTER, FILTER, reasons);
+		List<String> exceptTags = strings(c, "except-tags", at + ": ", MAX_FILTER, FILTER, reasons);
 		List<String> regions = strings(c, "regions", at + ": ", MAX_FILTER, FILTER, reasons);
 		List<String> scopes = strings(c, "scopes", at + ": ", MAX_FILTER, FILTER, reasons);
 		if (null != format)
@@ -347,25 +370,33 @@ record FeederConfig(List<Feed> feeds, List<Block> never, Duration timeout) {
 			for (String key : List.of("services", "except-services", "regions"))
 				if (c.hasPath(key) && !aws)
 					reasons.add(at + ": " + key + " is the aws format's - this feed is " + format.key());
+			for (String key : List.of("tags", "except-tags"))
+				if (c.hasPath(key) && !azure)
+					reasons.add(at + ": " + key + " is the azure format's - this feed is " + format.key());
 			if (c.hasPath("scopes") && !prefixes)
 				reasons.add(at + ": scopes is the prefixes format's - this feed is " + format.key());
 		}
-		if (aws)
+		List<String> include = List.of();
+		List<String> except = List.of();
+		if (aws || azure)
 		{
-			if (!c.hasPath("services"))
-				services = AWS_SERVICES;
-			else if (services.isEmpty())
-				reasons.add(at + ": services is empty - name the AWS services to list, e.g. [EC2]");
-			if (!c.hasPath("except-services"))
-				except = AWS_EXCEPT;
-			for (String service : services)
-				if (except.contains(service))
-					reasons.add(at + ": " + service + " is in services and in except-services"
-							+ (c.hasPath("except-services") ? "" : " (the default - write except-services to list it)"));
+			String includeKey = aws ? "services" : "tags";
+			String exceptKey = aws ? "except-services" : "except-tags";
+			include = c.hasPath(includeKey) ? (aws ? services : tags) : (aws ? AWS_SERVICES : AZURE_TAGS);
+			except = c.hasPath(exceptKey) ? (aws ? exceptServices : exceptTags) : (aws ? AWS_EXCEPT : AZURE_EXCEPT);
+			if (include.isEmpty())
+				reasons.add(at + ": " + includeKey + " is empty - name what to list, e.g. [" + (aws ? "EC2" : "AzureCloud") + "]");
+			for (String taken : include)
+				if (except.contains(taken))
+					reasons.add(at + ": " + taken + " is in " + includeKey + " and in " + exceptKey
+							+ (c.hasPath(exceptKey) ? "" : " (the default - write " + exceptKey + " to list it)"));
 		}
+		// a page that links to the file is the publisher's own; a URL of the operator's is the file itself
+		boolean discover = publishers && preset.discover();
 
-		return (reasons.size() == before) ? new Feed(name, source, url, format, list, every, maxAge, gap, minEntries,
-				maxEntries, List.copyOf(services), List.copyOf(except), List.copyOf(regions), List.copyOf(scopes)) : null;
+		return (reasons.size() == before) ? new Feed(name, source, url, discover, format, list, every, maxAge, gap,
+				minEntries, maxEntries, List.copyOf(include), List.copyOf(except), List.copyOf(regions), List.copyOf(scopes))
+				: null;
 	}
 
 	private static String text(Config c, String key) {

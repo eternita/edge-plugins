@@ -50,12 +50,15 @@ dependencies {
 	// What the node provides - never in the jar.
 	compileOnly "org.frontcache:frontcache-plugin-api:${frontcacheVersion}"
 	compileOnly 'org.slf4j:slf4j-api:2.0.17'
+	// the node's exporter registry, handed to bindMeters - the node shows a dropped-in plugin its own Micrometer
+	compileOnly 'io.micrometer:micrometer-core:1.17.1'
 
 	// No library of its own: this plugin needs nothing the node does not show it.
 
 	// The testkit brings the plugin API, JUnit 4 and PluginContract.
 	testImplementation "org.frontcache:frontcache-plugin-testkit:${frontcacheVersion}"
 	testImplementation 'org.slf4j:slf4j-api:2.0.17'
+	testImplementation 'io.micrometer:micrometer-core:1.17.1'
 }
 
 // One jar: the plugin's classes, its manifest, and every `implementation` library (relocate one when the comment at
