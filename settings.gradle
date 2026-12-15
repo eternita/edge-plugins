@@ -5,3 +5,4 @@ rootProject.name = 'edge-plugins'
 includeBuild('plugin-template')
 includeBuild('plugins/debug')
 includeBuild('plugins/crawler-feeder')
+includeBuild('plugins/reputation-feeder')

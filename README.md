@@ -12,6 +12,7 @@ both from `https://repo.eternita.co/maven2`. Plugins need a Frontcache 2.13.0 no
 | [plugin-template/](plugin-template/) | a starting point for a plugin of your own: one of each kind (decide, observe, serve), one shaded jar, a `sha256` task, a CI workflow. Its README is the guide to writing a plugin - the class-loader rule, the manifest, the kinds, the testkit |
 | [plugins/debug/](plugins/debug/) | `/fc-x/debug/`: how the node sees your request - the resolved client address, client type, the headers a plugin's view shows - and the guard's recent decisions about your address (loopback only by default) |
 | [plugins/crawler-feeder/](plugins/crawler-feeder/) | keeps `conf/lists/googlebot.txt` / `bingbot.txt` / `applebot.txt` current from the vendors' published ranges plus claimants confirmed by reverse DNS, for `client-ip:@lists/...` guard and bot rules |
+| [plugins/reputation-feeder/](plugins/reputation-feeder/) | keeps lists of addresses to restrict - Tor exits, the Spamhaus DROP lists, AWS, Google Cloud and Azure ranges, or any published list - current under `conf/lists/`, several feeds into one list; a feed that cannot be refreshed leaves its list, and nothing is fetched until its config names a feed |
 
 Each directory is a **standalone Gradle build**: copy one out into a repository of its own and it still builds.
 
