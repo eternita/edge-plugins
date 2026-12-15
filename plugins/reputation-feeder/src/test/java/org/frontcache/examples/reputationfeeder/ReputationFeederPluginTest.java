@@ -35,6 +35,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -51,6 +53,7 @@ import org.frontcache.plugin.testkit.PluginContract;
 import org.frontcache.plugin.testkit.PluginHarness;
 import org.frontcache.plugin.testkit.TestPluginContext;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -106,6 +109,16 @@ public class ReputationFeederPluginTest extends PluginContract {
 			: URI.create(base + "/routed/" + url.getHost() + url.getPath());
 	private String lastConfig;
 
+	/** What the plugin told the node of its health, in order - null for "nothing is wrong (any more)". */
+	private final List<String> told = Collections.synchronizedList(new ArrayList<>());
+	private final NodeHealth nodeHealth = new NodeHealth() {
+		@Override
+		synchronized boolean report(Object context, String reason) {
+			told.add(reason);
+			return super.report(context, reason);   // the testkit's context, where it has reportHealth (2.16.0)
+		}
+	};
+
 	@Before
 	public void startPublisher() throws IOException {
 		server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -151,7 +164,7 @@ public class ReputationFeederPluginTest extends PluginContract {
 	/** The node constructs the plugin with the real clock, the publishers and a spread; here all three are the test's. */
 	@Override
 	protected PluginHarness newHarness() {
-		return PluginHarness.of(new ReputationFeederPlugin(clock, route, () -> 0.0),
+		return PluginHarness.of(new ReputationFeederPlugin(clock, route, () -> 0.0, nodeHealth),
 				PluginHarness.manifestOf(ReputationFeederPlugin.class));
 	}
 
@@ -456,6 +469,120 @@ public class ReputationFeederPluginTest extends PluginContract {
 		assertFalse(status().feed("a").expired());
 		assertTrue(list("mixed").contains("198.51.100.1"));
 		assertTrue(list("mixed").contains("203.0.113.1"));
+	}
+
+	// ---- telling the node ----------------------------------------------------------------------------------------------
+
+	@Test
+	public void anExpiredFeedIsReportedToTheNodeOncePerChangeAndTakenBackWithASuccess() throws Exception {
+		answers.put("/a.txt", Answer.ok("198.51.100.1\n"));
+		answers.put("/b.txt", Answer.ok("203.0.113.1\n"));
+		configure(feed("a", "mixed", "/a.txt", "text", ", max-age = 2h"), feed("b", "mixed", "/b.txt", "text", ", max-age = 30d"));
+		awaitSettled("a", "b");
+		assertEquals("a start says its own state, once - no fetch and no reload says it again", Collections.singletonList(null), told);
+		assertNull(status().getHealth());
+
+		answers.put("/a.txt", new Answer(500, "", null));
+		clock.advance(Duration.ofMinutes(119));
+		plugin().sweep();
+		assertEquals("a feed that fails within its max-age is doing its job", 1, told.size());
+
+		clock.advance(Duration.ofMinutes(1));
+		plugin().sweep();
+		assertEquals(2, told.size());
+		assertEquals("1 feed is expired - its address blocks are off the list until a fetch succeeds: a (lists/mixed.txt,"
+				+ " last confirmed 2026-12-15T10:00:00Z, max-age 2h)", told.get(1));
+		assertEquals("status says what the node was told", told.get(1), status().getHealth());
+
+		// nothing in the reason moves with the clock: an hour of sweeps is no further report
+		for (int i = 0; i < 60; i++)
+		{
+			clock.advance(Duration.ofMinutes(1));
+			plugin().sweep();
+		}
+		assertEquals(2, told.size());
+
+		// a fetch that fails: the reason gains why
+		refreshAndWait("a");
+		await("the failure reported", () -> 3 == told.size());
+		assertTrue(told.get(2), told.get(2).startsWith(told.get(1) + " - last error: "));
+
+		answers.put("/a.txt", Answer.ok("198.51.100.1\n"));
+		refreshAndWait("a");
+		await("the report taken back", () -> 4 == told.size());
+		assertNull(told.get(3));
+		assertNull(status().getHealth());
+	}
+
+	@Test
+	public void aFeedExpiredWhileThePluginWasStoppedIsReportedByTheNextStart() throws Exception {
+		answers.put("/a.txt", Answer.ok("198.51.100.1\n"));
+		configure(feed("a", "a", "/a.txt", "text", ", max-age = 2h"));
+		awaitSettled("a");
+		answers.put("/a.txt", new Answer(500, "", null));
+
+		harness.stop(true);
+		told.clear();
+		clock.advance(Duration.ofHours(3));
+		harness.start();   // the node forgot whatever was reported: this start states it again, before any fetch
+		assertFalse(told.isEmpty());
+		assertTrue(told.get(0), told.get(0).startsWith("1 feed is expired"));
+		assertFalse(list("a").contains("198.51.100.1"));
+
+		// and a reload - stop(false), start - says it once more: the node dropped the report with the stop
+		awaitSettled("a");
+		int before = told.size();
+		harness.reload();
+		assertTrue(told.size() > before);
+		assertTrue(told.get(before), told.get(before).startsWith("1 feed is expired"));
+	}
+
+	@Test
+	public void aReportNamesThreeExpiredFeedsAndCountsTheRest() throws Exception {
+		String[] feeds = new String[5];
+		for (int i = 0; i < 5; i++)
+		{
+			answers.put("/f" + i + ".txt", Answer.ok("198.51.100." + (i + 1) + "\n"));
+			feeds[i] = feed("f" + i, (i < 4) ? "mixed" : "other", "/f" + i + ".txt", "text", ", max-age = 2h");
+		}
+		configure(feeds);
+		awaitSettled("f0", "f1", "f2", "f3", "f4");
+		clock.advance(Duration.ofHours(2));
+		plugin().sweep();
+
+		String reason = told.get(told.size() - 1);
+		assertTrue(reason, reason.startsWith("5 feeds are expired - their address blocks are off the lists until a fetch"
+				+ " succeeds: f0 (lists/mixed.txt, last confirmed 2026-12-15T10:00:00Z, max-age 2h); f1 ("));
+		assertTrue(reason, reason.endsWith("; and 2 more (reputation-feeder-status has each)"));
+		assertTrue("the node keeps 500 characters of a reason: " + reason.length(), reason.length() <= 500);
+		assertFalse("a reason is one line", reason.contains("\n"));
+	}
+
+	/**
+	 * The whole way, where the testkit is a 2.16.0 node's: what the plugin reports is what the node would show beside
+	 * {@code degraded}. Against an older testkit there is no method to reach, and the tests above hold the plugin.
+	 */
+	@Test
+	public void theNodeIsToldThroughPluginContextReportHealthWhereItHasIt() throws Exception {
+		Assume.assumeTrue("PluginContext.reportHealth is a 2.16.0 node's", new NodeHealth().offered());
+		java.lang.reflect.Method reportedHealth = TestPluginContext.class.getMethod("reportedHealth");
+		assertTrue(status().isHealthReported());
+
+		answers.put("/a.txt", Answer.ok("198.51.100.1\n"));
+		configure(feed("a", "a", "/a.txt", "text", ", max-age = 2h"));
+		awaitSettled("a");
+		assertNull(reportedHealth.invoke(harness.context()));
+
+		answers.put("/a.txt", new Answer(500, "", null));
+		clock.advance(Duration.ofHours(2));
+		plugin().sweep();
+		assertEquals(status().getHealth(), reportedHealth.invoke(harness.context()));
+		assertNotNull(reportedHealth.invoke(harness.context()));
+
+		answers.put("/a.txt", Answer.ok("198.51.100.1\n"));
+		refreshAndWait("a");
+		await("the report taken back", () -> null == status().getHealth());
+		assertNull(reportedHealth.invoke(harness.context()));
 	}
 
 	@Test

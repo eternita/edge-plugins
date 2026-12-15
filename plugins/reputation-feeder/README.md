@@ -30,7 +30,7 @@ failure ends with **fewer** addresses on a list, never more and never stale ones
 | what happens | what the plugin does |
 |---|---|
 | a fetch fails, or its result is not what the feed publishes | the feed keeps its last good result; the reason is in status |
-| a feed's publisher has not confirmed it for `max-age` | the feed's blocks **leave the list**; logged at ERROR, again every 10 minutes |
+| a feed's publisher has not confirmed it for `max-age` | the feed's blocks **leave the list**; logged at ERROR, again every 10 minutes, and the node shows the plugin as `degraded` (a 2.16.0 node - [below](#being-told-that-a-feed-expired)) |
 | the node shuts down | every list the plugin keeps is **emptied** - and written again from its data directory at the next start, before any fetch |
 | the plugin is disabled | nothing is enforced: the lists were emptied at the last shutdown |
 | a feed has nothing yet | the list is written with the other feeds' blocks |
@@ -214,7 +214,8 @@ A killed node leaves its lists as they were. When removing the plugin for good, 
   blocks held, the publisher's token, valid until, expired or not, last error, consecutive failures, `notBefore` (a
   refresh is refused until then), seconds to the next fetch, and the counts `fetched`, `unchanged` (a 304), `refused`
   (a result not taken), `failed` (no result); each list: blocks written, `covered` (left out because another block
-  holds them), `protectedBlocks` (a `never` block was cut out of them), `writeError`.
+  holds them), `protectedBlocks` (a `never` block was cut out of them), `writeError`. At the top, `health` - the
+  expired feeds, as the node is told; null with none - and `healthReported`: whether this node takes that report.
 - `reputation-feeder-refresh[&feed=<name>]` - fetch now, every feed or one; a feed asked for too soon is named in
   `notes` and not fetched. Write-gated: it rewrites `conf/lists`.
 - `reputation-feeder-lookup&address=<ip>` - "why was this customer challenged?": each feed holding the address, the
@@ -236,11 +237,25 @@ On the node's `/fc-metrics`, read at scrape time; the labels are the config's fe
 | `frontcache_reputation_list_blocks{list}` | address blocks the list file holds |
 | `frontcache_reputation_list_protected{list}` | blocks a `never` block was cut out of |
 
-**Alert on `frontcache_reputation_feed_expired == 1`**: an expired feed changes what the node enforces, and nothing
-else tells you but the log.
-
 A list is written only when its content changes, so its comments say when a feed's blocks last *changed*; when a feed
 was last *confirmed*, and until when it is valid, is in status.
+
+## Being told that a feed expired
+
+An expired feed changes what the node enforces - a rule on its list stops matching - and does it silently. Two ways to
+be told:
+
+- **The node's own plugin state, as of Frontcache 2.16.0.** While a feed is expired the plugin tells the node
+  (`PluginContext.reportHealth`), and the node reports it as **`degraded`** with the reason - which feed, which list,
+  when it was last confirmed, the last error: the console's Plugins screen shows a red panel, `get-node-stats` the
+  state and reason, `frontcache_plugin_state{plugin="reputation-feeder"}` reads 0, and a `plugin.state` event says
+  `degraded`, then `started` once every feed is confirmed again. It is the state a list that cannot be written gives,
+  so whatever watches that covers this - with Frontcache Pro's alerts, add `reputation-feeder` to the `plugin` list
+  of the `plugin-down` rule. The plugin keeps running and fetching all the while; a feed that fails and is still
+  within its `max-age` is not reported - it is doing its job.
+- **`frontcache_reputation_feed_expired == 1`** in Prometheus, on any node - and the only one of the two **before
+  2.16.0**: the plugin runs there as it always did, `reputation-feeder-status` says `healthReported: false`, and an
+  expired feed is in the log, the status and this series only.
 
 ## Credits and terms
 
@@ -270,6 +285,6 @@ front-cache.plugins = reputation-feeder
 front-cache.plugins.reputation-feeder.sha256 = <./gradlew sha256>
 ```
 
-and restart the node (2.13.0 or later). Its tests run the feeds against a loopback HTTP server, on a clock of their
+and restart the node (2.13.0 or later; an expired feed shows as a degraded plugin from 2.16.0). Its tests run the feeds against a loopback HTTP server, on a clock of their
 own, with samples written for them in documentation address space - no network, and no publisher's data in the
 repository. They run with `./gradlew build`, here or at the repository root.

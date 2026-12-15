@@ -62,6 +62,32 @@ public class FeederStatusResponse extends ActionResponse {
 	private final List<FeedStatus> feeds = new ArrayList<>();
 	private final List<ListStatus> lists = new ArrayList<>();
 	private final List<String> notes = new ArrayList<>();
+	private String health;
+	private boolean healthReported;
+
+	/**
+	 * What stops the plugin doing its job - the feeds that are expired; null with none. It is the reason a node shows
+	 * beside the plugin's state {@code degraded} when {@link #isHealthReported()}.
+	 */
+	public String getHealth() {
+		return health;
+	}
+
+	public void setHealth(String health) {
+		this.health = health;
+	}
+
+	/**
+	 * Whether this node takes the plugin's report ({@code PluginContext.reportHealth}, 2.16.0). False: an expired feed
+	 * does not make the plugin {@code degraded} - alert on {@code frontcache_reputation_feed_expired} instead.
+	 */
+	public boolean isHealthReported() {
+		return healthReported;
+	}
+
+	public void setHealthReported(boolean healthReported) {
+		this.healthReported = healthReported;
+	}
 
 	public List<FeedStatus> getFeeds() {
 		return feeds;

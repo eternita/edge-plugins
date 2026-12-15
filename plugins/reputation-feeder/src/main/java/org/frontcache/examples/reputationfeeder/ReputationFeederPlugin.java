@@ -85,6 +85,11 @@ import com.typesafe.config.Config;
  * (write-gated) to fetch now - never sooner after the last attempt than the publisher allows - and
  * {@code reputation-feeder-lookup&address=<ip>}: which feeds and lists hold an address. Meters:
  * {@code frontcache_reputation_feed_*} per feed and {@code frontcache_reputation_list_*} per list.
+ *
+ * <p><b>An expired feed changes what the node enforces, so the node is told</b> ({@link NodeHealth}, a 2.16.0 node's
+ * {@code PluginContext.reportHealth}): while a feed is expired the plugin is {@code degraded} on the console's Plugins
+ * screen and in a {@code plugin.state} event, and {@code started} again once every feed is confirmed. On an older
+ * node the log, the status and the meters say it.
  */
 public final class ReputationFeederPlugin implements FrontcachePlugin {
 
@@ -107,6 +112,8 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	static final double JITTER = 0.10;
 	/** {@code PluginContext.writeList}'s limit, the marker line included. */
 	static final int MAX_LIST_LINES = 100_000;
+	/** The expired feeds a health report names - the node keeps 500 characters of a reason. */
+	static final int HEALTH_FEEDS = 3;
 
 	private static final Logger LOG = LoggerFactory.getLogger(ReputationFeederPlugin.class);
 
@@ -155,6 +162,13 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	private final Clock clock;
 	private final UnaryOperator<URI> route;
 	private final DoubleSupplier random;
+	private final NodeHealth nodeHealth;
+
+	/** The lock of what the node was last told - one report per change, in the order the changes happened. */
+	private final Object health = new Object();
+	private boolean healthSaid;
+	private String healthReason;
+	private boolean healthUnheard;
 
 	private volatile FeederConfig config = FeederConfig.none();
 	private final Map<String, FeedState> states = new ConcurrentHashMap<>();
@@ -191,9 +205,15 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	 * @param random 0 (inclusive) to 1 (exclusive), for the spread of fetches
 	 */
 	ReputationFeederPlugin(Clock clock, UnaryOperator<URI> route, DoubleSupplier random) {
+		this(clock, route, random, new NodeHealth());
+	}
+
+	/** @param nodeHealth how the node is told of an expired feed - the tests listen in */
+	ReputationFeederPlugin(Clock clock, UnaryOperator<URI> route, DoubleSupplier random, NodeHealth nodeHealth) {
 		this.clock = clock;
 		this.route = route;
 		this.random = random;
+		this.nodeHealth = nodeHealth;
 	}
 
 	// ---- config ------------------------------------------------------------------------------------------------
@@ -219,6 +239,9 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 	public synchronized void start(PluginContext context) {
 		this.context = context;
 		this.scheduler = context.scheduler();
+		synchronized (health) {
+			healthSaid = false;   // the node forgets a report when a plugin stops: this start says its own
+		}
 		loadState();
 		this.started = true;
 		schedule();
@@ -291,6 +314,7 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 				rebuild(list);
 		}
 		saveState();
+		reportHealth();   // a restart after a long stop, or a shorter max-age: a feed may be expired before any fetch
 
 		if (null == scheduler)
 		{
@@ -494,6 +518,7 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		} finally {
 			saveState();
 			state.running.unlock();
+			reportHealth();
 		}
 	}
 
@@ -619,6 +644,61 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 				ListState ls = listStates.get(list);
 				if (dirty.contains(list) || (null != ls && null != ls.writeError))
 					rebuild(list);
+			}
+		}
+		reportHealth();
+	}
+
+	// ---- health ----------------------------------------------------------------------------------------------------
+
+	/**
+	 * What stops the plugin doing its job, as the node is told: the feeds past their {@code max-age}, whose blocks are
+	 * off their lists. Null with none. Nothing in it changes with the clock alone, so a standing trouble is one report.
+	 *
+	 * <p>Only expiry: a feed that fails and still holds a result within its {@code max-age} is doing its job, and a
+	 * list an operator's file stands in the way of is the node's own finding - it reports that itself.
+	 */
+	String healthReason() {
+		FeederConfig cfg = config;
+		List<String> expired = new ArrayList<>();
+		String error = null;
+		for (FeederConfig.Feed feed : cfg.feeds())
+		{
+			FeedState state = states.get(feed.name());
+			Instant success = (null == state) ? null : state.lastSuccess;
+			if (null == state || !state.expired || null == success)
+				continue;
+			error = state.lastError;
+			expired.add(feed.name() + " (lists/" + feed.list() + ".txt, last confirmed " + success.truncatedTo(ChronoUnit.SECONDS)
+					+ ", max-age " + FeederConfig.text(feed.maxAge()) + ")");
+		}
+		if (expired.isEmpty())
+			return null;
+		if (1 == expired.size())
+			return "1 feed is expired - its address blocks are off the list until a fetch succeeds: " + expired.get(0)
+					+ ((null == error) ? "" : " - last error: " + plain(error, 160));
+		int more = expired.size() - HEALTH_FEEDS;
+		return expired.size() + " feeds are expired - their address blocks are off the lists until a fetch succeeds: "
+				+ String.join("; ", expired.subList(0, Math.min(expired.size(), HEALTH_FEEDS)))
+				+ ((0 < more) ? "; and " + more + " more (reputation-feeder-status has each)" : "");
+	}
+
+	/** Tells the node when what {@link #healthReason()} says has changed since it was last told in this start. */
+	private void reportHealth() {
+		PluginContext c = context;
+		synchronized (health) {
+			if (!started || null == c)
+				return;
+			String reason = healthReason();
+			if (healthSaid && java.util.Objects.equals(reason, healthReason))
+				return;
+			healthSaid = true;
+			healthReason = reason;
+			if (!nodeHealth.report(c, reason) && null != reason && !nodeHealth.offered() && !healthUnheard)
+			{
+				healthUnheard = true;
+				LOG.info("reputation-feeder: this node has no PluginContext.reportHealth (before 2.16.0) - an expired feed"
+						+ " does not show as a degraded plugin; watch frontcache_reputation_feed_expired or this log");
 			}
 		}
 	}
@@ -1080,6 +1160,8 @@ public final class ReputationFeederPlugin implements FrontcachePlugin {
 		FeederStatusResponse response = new FeederStatusResponse();
 		response.setAction(action);
 		response.setResponseStatus(ActionResponse.RESPONSE_STATUS_OK);
+		response.setHealth(started ? healthReason() : null);
+		response.setHealthReported(nodeHealth.offered());
 		for (FeederConfig.Feed feed : cfg.feeds())
 		{
 			FeedState state = states.get(feed.name());
