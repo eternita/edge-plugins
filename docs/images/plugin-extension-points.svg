@@ -1,0 +1,237 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 970" width="1280" height="970" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Frontcache plugin architecture: extension points</title>
+  <desc>How a plugin gets into a Frontcache node (bundled or dropped in, one manifest, one registry), the typed seams on the request thread (E3 Decide, E2 Serve, E5 Replace, E4 Transform), and the kinds that run on the plugin's own threads (E1 Observe, E6 Manage).</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0d9488"/></marker>
+    <style>
+      .t   { fill:#0f172a; }
+      .h1  { font-size:22px; font-weight:700; fill:#0f172a; }
+      .sub { font-size:13px; fill:#475569; }
+      .sec { font-size:12px; font-weight:700; fill:#64748b; letter-spacing:0.06em; }
+      .bt  { font-size:14px; font-weight:700; fill:#0f172a; }
+      .st  { font-size:13px; font-weight:700; fill:#0f172a; }
+      .b   { font-size:12px; fill:#334155; }
+      .s   { font-size:11px; fill:#475569; }
+      .m   { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .box { fill:#f8fafc; stroke:#94a3b8; stroke-width:1.2; }
+      .stg { fill:#ffffff; stroke:#475569; stroke-width:1.4; }
+      .fail{ font-size:11px; font-weight:700; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="970" fill="#ffffff"/>
+
+  <!-- Title -->
+  <text x="40" y="44" class="h1">Frontcache plugins: extension points</text>
+  <text x="40" y="68" class="sub">One manifest, one registry, typed seams on the request path - the core keeps the pipeline. <tspan class="m">org.frontcache:frontcache-plugin-api</tspan>, <tspan class="m">plugin-api = 1</tspan>, as of 2.13.0.</text>
+
+  <!-- ============ Row 1: how a plugin gets in ============ -->
+  <text x="40" y="100" class="sec">1 · HOW A PLUGIN GETS IN</text>
+
+  <!-- Bundled -->
+  <rect x="40" y="112" width="290" height="84" rx="8" class="box"/>
+  <text x="56" y="134" class="bt">Bundled</text>
+  <text x="56" y="154" class="b">WEB-INF/lib or the host app's class path</text>
+  <text x="56" y="170" class="b">core's class loader, exact core version</text>
+  <text x="56" y="186" class="b">gets <tspan class="m">BundledPluginContext</tspan></text>
+
+  <!-- Dropped in -->
+  <rect x="40" y="208" width="290" height="84" rx="8" class="box"/>
+  <text x="56" y="230" class="bt">Dropped in</text>
+  <text x="56" y="250" class="b m" font-size="11.5">FRONTCACHE_HOME/plugins/&lt;id&gt;/*.jar</text>
+  <text x="56" y="266" class="b">enabled in <tspan class="m" font-size="11.5">front-cache.plugins</tspan>, sha256 pin</text>
+  <text x="56" y="282" class="b">own loader that sees the plugin API only</text>
+
+  <path d="M330 154 C350 154 348 190 366 190" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+  <path d="M330 250 C350 250 348 214 366 214" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Manifest -->
+  <rect x="370" y="112" width="260" height="180" rx="8" class="box"/>
+  <text x="386" y="134" class="bt">Manifest</text>
+  <text x="386" y="152" class="s m" font-size="9">META-INF/frontcache-plugin.properties</text>
+  <g class="m" font-size="11.5" fill="#0f172a">
+    <text x="386" y="174">id = geoip</text>
+    <text x="386" y="190">class = org.example.GeoIp</text>
+    <text x="386" y="206">version = 1.2.0</text>
+    <text x="386" y="222">license = Apache-2.0</text>
+    <text x="386" y="238">plugin-api = 1</text>
+    <text x="386" y="254">kinds = decide, manage</text>
+    <text x="386" y="270">config = geoip.conf</text>
+  </g>
+  <text x="386" y="285" class="s">serve adds: cookies, challenges</text>
+
+  <path d="M630 202 L666 202" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Registry -->
+  <rect x="670" y="112" width="330" height="180" rx="8" class="box"/>
+  <text x="686" y="134" class="bt"><tspan class="m">FrontcachePlugins</tspan> - the registry</text>
+  <text x="686" y="156" class="b">• kinds declared in the manifest, then checked</text>
+  <text x="686" y="174" class="b">• <tspan class="m">conf/&lt;config&gt;</tspan> read whole or refused whole;</text>
+  <text x="686" y="190" class="b">   <tspan class="m">reload-plugin-config</tspan> re-reads it</text>
+  <text x="686" y="208" class="b">• every call wrapped, metered, bounded</text>
+  <text x="686" y="226" class="b">• a plugin that throws in start is dropped</text>
+  <text x="686" y="242" class="b">   until the next start - the node always starts</text>
+  <text x="686" y="260" class="b">• unknown management action: still a ping</text>
+  <text x="686" y="278" class="b">• no hot code reload: a jar changes on restart</text>
+
+  <path d="M1000 202 L1036 202" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- Visibility -->
+  <rect x="1040" y="112" width="200" height="180" rx="8" class="box"/>
+  <text x="1056" y="134" class="bt">Visible to operators</text>
+  <text x="1056" y="158" class="b m" font-size="11">get-node-stats plugins[]</text>
+  <text x="1056" y="174" class="s">source, kinds, state, config</text>
+  <text x="1056" y="198" class="b">console <tspan font-weight="700">Plugins</tspan> screen</text>
+  <text x="1056" y="214" class="s">per edge; reload config</text>
+  <text x="1056" y="238" class="b m" font-size="11">frontcache_plugin_*</text>
+  <text x="1056" y="254" class="s">metrics, per plugin</text>
+  <text x="1056" y="278" class="s">one startup line each</text>
+
+  <!-- registry -> request path -->
+  <path d="M835 292 L835 334" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="845" y="320" class="s">hands each plugin the seams its declared kinds allow</text>
+
+  <!-- ============ Row 2: the request thread ============ -->
+  <text x="40" y="326" class="sec">2 · ON THE REQUEST THREAD</text>
+  <rect x="30" y="336" width="1220" height="294" rx="10" fill="#fbfcfe" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="2 0"/>
+
+  <!-- Pipeline stages -->
+  <g>
+    <rect x="60" y="356" width="190" height="70" rx="8" class="stg"/>
+    <text x="155" y="380" class="st" text-anchor="middle">Request in</text>
+    <text x="155" y="398" class="s" text-anchor="middle">client address, client type,</text>
+    <text x="155" y="413" class="s" text-anchor="middle">visitor type</text>
+
+    <rect x="290" y="356" width="190" height="70" rx="8" class="stg"/>
+    <text x="385" y="380" class="st" text-anchor="middle">Guard rules</text>
+    <text x="385" y="398" class="s m" text-anchor="middle" font-size="9.5">guard-rules.conf, bots.conf</text>
+    <text x="385" y="413" class="s" text-anchor="middle">reject · redirect · challenge</text>
+    <circle cx="468" cy="368" r="5" fill="#2563eb"/>
+
+    <rect x="520" y="356" width="190" height="70" rx="8" class="stg"/>
+    <text x="615" y="380" class="st m" text-anchor="middle" font-size="12.5">/fc-x/&lt;id&gt;/ routing</text>
+    <text x="615" y="398" class="s" text-anchor="middle">after the guard, before cache</text>
+    <text x="615" y="413" class="s" text-anchor="middle">never cached or forwarded</text>
+    <circle cx="698" cy="368" r="5" fill="#2563eb"/>
+
+    <rect x="750" y="356" width="190" height="70" rx="8" class="stg"/>
+    <text x="845" y="380" class="st" text-anchor="middle">Cache / origin</text>
+    <text x="845" y="398" class="s" text-anchor="middle">cache, includes, origin</text>
+    <text x="845" y="413" class="s" text-anchor="middle">circuit breakers, fallbacks</text>
+    <circle cx="928" cy="368" r="5" fill="#2563eb"/>
+
+    <rect x="980" y="356" width="190" height="70" rx="8" class="stg"/>
+    <text x="1075" y="380" class="st" text-anchor="middle">Response written</text>
+    <text x="1075" y="398" class="s" text-anchor="middle">to the visitor</text>
+    <circle cx="1158" cy="368" r="5" fill="#2563eb"/>
+
+    <path d="M250 391 L286 391" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+    <path d="M480 391 L516 391" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+    <path d="M710 391 L746 391" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+    <path d="M940 391 L976 391" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  </g>
+
+  <!-- Socket connectors -->
+  <g stroke-width="2">
+    <line x1="385" y1="426" x2="385" y2="476" stroke="#ea580c"/>
+    <circle cx="385" cy="476" r="3.5" fill="#ea580c"/>
+    <line x1="615" y1="426" x2="615" y2="476" stroke="#16a34a"/>
+    <circle cx="615" cy="476" r="3.5" fill="#16a34a"/>
+    <line x1="845" y1="426" x2="845" y2="476" stroke="#7c3aed" stroke-dasharray="4 3"/>
+    <circle cx="845" cy="476" r="3.5" fill="#7c3aed"/>
+    <line x1="1075" y1="426" x2="1075" y2="476" stroke="#9ca3af" stroke-dasharray="4 3"/>
+    <circle cx="1075" cy="476" r="3.5" fill="#9ca3af"/>
+  </g>
+
+  <!-- E3 Decide -->
+  <rect x="290" y="476" width="190" height="138" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="302" y="498" class="st" fill="#9a3412">E3 · Decide</text>
+  <text x="302" y="516" class="b m" font-size="11">ext:&lt;name&gt;[:&lt;arg&gt;]</text>
+  <text x="302" y="532" class="s">a yes/no the core asks, on</text>
+  <text x="302" y="548" class="s">a read-only <tspan class="m">RequestView</tspan></text>
+  <text x="302" y="564" class="s">budget: p99 200 µs a minute</text>
+  <text x="302" y="586" class="fail" fill="#9a3412">fails as: the rule does</text>
+  <text x="302" y="601" class="fail" fill="#9a3412">not match (no answer)</text>
+
+  <!-- E2 Serve -->
+  <rect x="520" y="476" width="190" height="138" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="532" y="498" class="st" fill="#166534">E2 · Serve</text>
+  <text x="532" y="516" class="b m" font-size="11">PluginEndpoint</text>
+  <text x="532" y="532" class="s">its own path only; a narrowed</text>
+  <text x="532" y="548" class="s">view, buffered, 32 at a time</text>
+  <text x="532" y="564" class="s"><tspan class="m">EvidenceSigner</tspan> signs passes</text>
+  <text x="532" y="586" class="fail" fill="#166534">fails as: 503;</text>
+  <text x="532" y="601" class="fail" fill="#166534">no plugin: 404</text>
+
+  <!-- E5 Replace -->
+  <rect x="750" y="476" width="190" height="138" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="762" y="498" class="st" fill="#5b21b6">E5 · Replace</text>
+  <text x="762" y="516" class="b m" font-size="11">CacheProcessor</text>
+  <text x="762" y="532" class="b m" font-size="11">FallbackResolver</text>
+  <text x="762" y="548" class="s">class path only, never from</text>
+  <text x="762" y="564" class="s">a plugin directory</text>
+  <text x="762" y="586" class="fail" fill="#5b21b6">fails as: the node</text>
+  <text x="762" y="601" class="fail" fill="#5b21b6">does not start</text>
+
+  <!-- E4 Transform -->
+  <rect x="980" y="476" width="190" height="138" rx="8" fill="#f9fafb" stroke="#9ca3af" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="992" y="498" class="st" fill="#4b5563">E4 · Transform</text>
+  <text x="992" y="516" class="s">reserved: the kind and its</text>
+  <text x="992" y="532" class="s">name are kept for a proposal</text>
+  <text x="992" y="548" class="s">of its own (store time or</text>
+  <text x="992" y="564" class="s">serve time?)</text>
+  <text x="992" y="586" class="fail" fill="#4b5563">fails as: the response</text>
+  <text x="992" y="601" class="fail" fill="#4b5563">passes untouched</text>
+
+  <!-- Event tap -->
+  <path d="M75 426 L75 674" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrBlue)"/>
+  <text x="88" y="456" class="s" fill="#1d4ed8" font-weight="700">events, after the decision</text>
+  <text x="88" y="474" class="s" fill="#1d4ed8">a non-blocking offer() into</text>
+  <text x="88" y="490" class="s" fill="#1d4ed8">each subscriber's queue;</text>
+  <text x="88" y="506" class="s" fill="#1d4ed8">zero cost when nothing</text>
+  <text x="88" y="522" class="s" fill="#1d4ed8">listens</text>
+  <circle cx="93" cy="550" r="5" fill="#2563eb"/>
+  <text x="104" y="554" class="s" fill="#1d4ed8">a stage that emits events</text>
+
+  <!-- writeList feedback (E6 -> guard) -->
+  <path d="M700 676 L700 648 L500 648 L500 446 L460 446 L460 430" fill="none" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arrTeal)"/>
+  <text x="712" y="652" class="s" fill="#0f766e"><tspan class="m">writeList</tspan> → <tspan class="m">conf/lists/&lt;name&gt;.txt</tspan>, read live by a core <tspan class="m">client-ip:@lists/</tspan> rule</text>
+
+  <!-- ============ Row 3: plugin's own threads ============ -->
+  <text x="92" y="666" class="sec">3 · OFF THE REQUEST PATH - THE PLUGIN'S OWN THREADS</text>
+
+  <!-- E1 Observe -->
+  <rect x="40" y="678" width="570" height="184" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="96" y="702" class="bt" fill="#1e40af">E1 · Observe - the event bus</text>
+  <text x="96" y="722" class="b"><tspan class="m">EventListener</tspan>: <tspan class="m">subscribes()</tspan>, <tspan class="m">onEvents(batch)</tspan> on its own thread</text>
+  <text x="96" y="740" class="b">bounded queue per subscriber (10,000), batches of up to 500</text>
+  <g class="m" font-size="10.5" fill="#1e3a8a">
+    <text x="96" y="762">GuardMatched  RateLimitExceeded  GuardSummary (10 s)</text>
+    <text x="96" y="778">CircuitStateChanged  OriginError  FallbackServed</text>
+    <text x="96" y="794">ChallengeIssued  ChallengeResult  CacheInvalidated</text>
+    <text x="96" y="810">ConfigReloaded  PluginStateChanged  RequestCompleted (sampled)</text>
+  </g>
+  <text x="96" y="830" class="s">never a cookie, Authorization, a key or a body; the client key hashed</text>
+  <text x="96" y="850" class="fail" fill="#1e40af">fails as: events dropped, and counted</text>
+
+  <!-- E6 Manage -->
+  <rect x="640" y="678" width="600" height="184" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.5"/>
+  <text x="656" y="702" class="bt" fill="#115e59">E6 · Manage - the control plane</text>
+  <text x="656" y="724" class="b">lifecycle: <tspan class="m">start</tspan> / <tspan class="m">stop</tspan> / config reload, <tspan class="m">modeKnown</tspan></text>
+  <text x="656" y="742" class="b"><tspan class="m">scheduler()</tspan>: wrapped tasks on shared daemon threads, cancelled at stop</text>
+  <text x="656" y="760" class="b">management actions, after every core name - never shadowing one</text>
+  <text x="656" y="778" class="b"><tspan class="m">bindMeters</tspan> (Micrometer), read at scrape time; its own <tspan class="m">plugins/&lt;id&gt;/data/</tspan></text>
+  <text x="656" y="796" class="b"><tspan class="m">writeList(name, lines)</tspan>: atomic, whole or refused, behind</text>
+  <text x="656" y="812" class="b">   <tspan class="m"># managed by plugin &lt;id&gt;</tspan> - an operator's file is never overwritten</text>
+  <text x="656" y="850" class="fail" fill="#115e59">fails as: dropped until the next start</text>
+
+  <!-- ============ Footer ============ -->
+  <line x1="40" y1="884" x2="1240" y2="884" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="40" y="906" class="bt">A plugin that fails is a plugin that is absent.</text>
+  <text x="40" y="926" class="b">Every call into plugin code is wrapped, metered and bounded. What "absent" means is decided by the core, per kind (each "fails as" line),</text>
+  <text x="40" y="942" class="b">and is always what a node that never had the plugin does.</text>
+  <rect x="890" y="933" width="26" height="14" rx="3" fill="#ffffff" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="5 3"/>
+  <text x="924" y="944" class="s">dashed: not offered to a dropped-in plugin</text>
+</svg>

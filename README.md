@@ -5,6 +5,8 @@ from `FRONTCACHE_HOME/plugins/<id>/`, built against the Apache-2.0 plugin API
 (`org.frontcache:frontcache-plugin-api`) and tested with the plugin testkit (`org.frontcache:frontcache-plugin-testkit`),
 both from `https://repo.eternita.co/maven2`. Plugins need a Frontcache 2.13.0 node or later.
 
+![Frontcache plugins: how a plugin gets in, the seams on the request thread (decide, serve, replace, transform) and the kinds on the plugin's own threads (observe, manage)](docs/images/plugin-extension-points.svg)
+
 | directory | what |
 |---|---|
 | [plugin-template/](plugin-template/) | a starting point for a plugin of your own: one of each kind (decide, observe, serve), one shaded jar, a `sha256` task, a CI workflow. Its README is the guide to writing a plugin - the class-loader rule, the manifest, the kinds, the testkit |
