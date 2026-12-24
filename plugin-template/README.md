@@ -68,6 +68,9 @@ The API's javadoc is the contract; the testkit's `PluginContract` checks it (`Ex
 
 - **The manifest** (`META-INF/frontcache-plugin.properties`) names the entry class and declares the kinds; the node
   refuses a plugin that contributes a kind it did not declare. A `.properties` file has no trailing comments.
+- **`secrets` names the config's secret settings** (`secrets = example.webhook.url`; empty when there are none). A key
+  without the `config` scope is shown the file with those masked - and, until the manifest has the line, not at all.
+  A node before 2.17.0 logs an *unknown key* WARN for it and runs the plugin.
 - **Constructor cheap, `start` quick.** Background work goes on `context.scheduler()`, scheduled in `start` - its
   tasks are cancelled when the plugin stops, a reload included.
 - **A predicate runs on the request thread**: pure, from memory, no I/O, answering (not throwing) for a view whose
